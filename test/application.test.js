@@ -110,7 +110,7 @@ test('IDEA configuration wins over matching Spring auto-discovery and configs st
   const otherResult = await app.dispatch(other, {op: 'scan'});
   assert.equal(otherResult.configs.length, 1);
   assert.equal(otherResult.configs[0].kind, 'frontend');
-  assert.equal(otherResult.configs[0].name, '. · start');
+  assert.equal(otherResult.configs[0].name, 'start');
   const rootAgain = await app.dispatch(root, {op: 'list'});
   assert.equal(rootAgain.configs.length, 1);
   assert.equal(rootAgain.configs[0].id, saved.id);
@@ -141,4 +141,42 @@ test('candidate with unresolved IDEA prerequisites is listed but not auto-saved 
   const listed = await app.dispatch(root, {op: 'list'});
   assert.equal(listed.configs.length, 1);
   await assert.rejects(() => app.dispatch(root, {op: 'start', id: candidate.id}), /识别问题/);
+});
+
+test('scan refreshes legacy default names while preserving custom names', async (t) => {
+  const root = await tempDir('legacy-name-project-');
+  const storage = await tempDir('legacy-name-store-');
+  await writeFiles(root, {
+    'package.json': JSON.stringify({scripts: {dev: 'vite', start: 'vite'}}),
+    'pom.xml': POM,
+    'mvnw': '#!/bin/sh\n',
+    'src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
+  });
+  const app = createApplication(storage);
+  t.after(() => app.dispose());
+  const base = {cwd: '.', env: {}, issues: []};
+  await app.dispatch(root, {op: 'save', config: {...base, id: 'old-frontend', kind: 'frontend',
+    name: '. · dev', command: 'npm', args: ['run', 'dev'],
+    metadata: {packageDir: '.', script: 'dev', packageManager: 'npm'}}});
+  await app.dispatch(root, {op: 'save', config: {...base, id: 'custom-frontend', kind: 'frontend',
+    name: '我的启动', command: 'npm', args: ['run', 'start'],
+    metadata: {packageDir: '.', script: 'start', packageManager: 'npm'}}});
+  await app.dispatch(root, {op: 'save', config: {...base, id: 'manual-rename', kind: 'frontend',
+    name: '临时名称', command: 'npm', args: ['run', 'start'],
+    metadata: {packageDir: '.', script: 'start', packageManager: 'npm'}}});
+  await app.dispatch(root, {op: 'save', config: {...base, id: 'manual-rename', kind: 'frontend',
+    name: '. · start', command: 'npm', args: ['run', 'start'],
+    metadata: {packageDir: '.', script: 'start', packageManager: 'npm'}}});
+  await app.dispatch(root, {op: 'save', config: {...base, id: 'old-spring', kind: 'spring',
+    name: `${path.basename(root)} · com.example.App`, command: './mvnw', args: ['spring-boot:run'],
+    metadata: {tool: 'maven', moduleDir: '.', mainClass: 'com.example.App', evidence: 'source'}}});
+
+  const scanned = await app.dispatch(root, {op: 'scan'});
+  const byId = new Map(scanned.configs.map(config => [config.id, config.name]));
+  assert.equal(byId.size, 4);
+  assert.equal(byId.get('old-frontend'), 'dev');
+  assert.equal(byId.get('custom-frontend'), '我的启动');
+  assert.equal(byId.get('manual-rename'), '. · start');
+  assert.equal(byId.get('old-spring'), `${path.basename(root)} · App`);
+  assert.deepEqual(scanned.warnings, []);
 });

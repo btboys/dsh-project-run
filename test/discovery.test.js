@@ -55,8 +55,8 @@ test('frontend discovers every script in every package and infers package manage
   const files = await collectFiles(root, []);
   const candidates = await discoverFrontend(root, files, []);
   const names = candidates.map(c => c.name);
-  assert.ok(names.includes('. · dev'));
-  assert.ok(names.includes('. · custom'));
+  assert.ok(names.includes('dev'));
+  assert.ok(names.includes('custom'));
   assert.ok(names.includes('apps/web · dev'));
   assert.ok(names.includes('apps/web · build'));
   assert.ok(names.includes('apps/admin · dev'));

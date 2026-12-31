@@ -19,6 +19,7 @@ test('Maven multi-module source is auto-configured with the root wrapper', async
   assert.equal(candidates.length, 1);
   const [candidate] = candidates;
   assert.equal(candidate.kind, 'spring');
+  assert.equal(candidate.name, 'app · OrderApplication');
   assert.equal(candidate.cwd, 'app');
   assert.equal(candidate.command, '../mvnw');
   assert.deepEqual(candidate.args, ['-f', 'pom.xml', '-Dspring-boot.run.main-class=com.example.order.OrderApplication', 'spring-boot:run']);
@@ -41,6 +42,8 @@ test('Gradle multi-module Kotlin top-level main uses bootRun and JVM file class'
   const candidates = await discoverSpring(root, files, []);
   assert.equal(candidates.length, 1);
   const [candidate] = candidates;
+  assert.equal(candidate.name, 'api · ApiApplicationKt');
+  assert.ok(!candidate.name.includes('com.example'));
   assert.equal(candidate.cwd, '.');
   assert.equal(candidate.command, './gradlew');
   assert.ok(candidate.args.includes(':api:bootRun'));
@@ -83,6 +86,20 @@ test('Gradle module with multiple main entries is flagged instead of passing an 
   assert.equal(candidates.length, 2);
   assert.ok(candidates.every(c => c.command === ''));
   assert.ok(candidates.every(c => /不能从命令行指定启动类/.test(c.issues.join('\n'))));
+});
+
+test('duplicate simple main class names across packages stay distinguishable', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'settings.gradle': "include ':app'",
+    'app/build.gradle': "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
+    'app/src/main/java/com/a/App.java': JAVA_APP('com.a', 'App'),
+    'app/src/main/java/com/b/App.java': JAVA_APP('com.b', 'App'),
+  });
+  const files = ['settings.gradle', 'app/build.gradle',
+    'app/src/main/java/com/a/App.java', 'app/src/main/java/com/b/App.java'];
+  const candidates = await discoverSpring(root, files, []);
+  assert.deepEqual(candidates.map(candidate => candidate.name).sort(), ['app · com.a.App', 'app · com.b.App']);
 });
 
 test('Maven explicit mainClass overrides multiple sources and resolves properties', async () => {

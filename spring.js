@@ -26,6 +26,11 @@ function moduleLabel(root, moduleDir) {
   return moduleDir === '.' ? path.basename(path.resolve(root)) : moduleDir;
 }
 
+function springName(label, mainClass, duplicateSimple) {
+  const simple = mainClass.split('.').pop();
+  return `${label} · ${duplicateSimple ? mainClass : simple}`;
+}
+
 async function readSmall(root, rel, warnings, limit = MAX_FILE) {
   const target = path.join(root, rel);
   if ((await fs.stat(target)).size > limit) throw new Error('文件超过大小上限');
@@ -375,7 +380,7 @@ async function discoverSpring(root, files, warnings = []) {
   }
 
   const candidates = [];
-  const add = (info, mainClass, explicit, sourceList) => {
+  const add = (info, mainClass, explicit, sourceList, duplicateSimple = false) => {
     const label = moduleLabel(root, info.moduleDir);
     const issues = [...info.issues];
     if (explicit && explicit.issue) issues.push(explicit.issue);
@@ -402,7 +407,7 @@ async function discoverSpring(root, files, warnings = []) {
     const evidence = explicit ? 'build descriptor' : 'source';
     candidates.push({
       id: idFor('spring', [info.moduleDir, mainClass || safeMain]),
-      kind: 'spring', name: `${label} · ${safeMain}`, cwd, command, args, env, issues,
+      kind: 'spring', name: springName(label, safeMain, duplicateSimple), cwd, command, args, env, issues,
       metadata: {
         tool: info.tool, moduleDir: info.moduleDir, modulePath: info.modulePath || null,
         settingsRoot: info.settingsRoot || null, mainClass: mainClass || null, evidence,
@@ -425,8 +430,13 @@ async function discoverSpring(root, files, warnings = []) {
       if (info.explicit && info.explicit.issue) add(info, null, info.explicit, sources);
       continue;
     }
+    const simpleCounts = new Map();
     for (const item of unique) {
-      add(info, item.mainClass, null, unique);
+      const simple = item.mainClass.split('.').pop();
+      simpleCounts.set(simple, (simpleCounts.get(simple) || 0) + 1);
+    }
+    for (const item of unique) {
+      add(info, item.mainClass, null, unique, simpleCounts.get(item.mainClass.split('.').pop()) > 1);
     }
     if (unique.length > 1) {
       for (const candidate of candidates.filter(c => c.metadata && c.metadata.moduleDir === dir)) {
@@ -442,9 +452,14 @@ async function discoverSpring(root, files, warnings = []) {
     if (!orphans.has(item.mainClass)) orphans.set(item.mainClass, []);
     orphans.get(item.mainClass).push(item);
   }
+  const orphanSimpleCounts = new Map();
+  for (const mainClass of orphans.keys()) {
+    const simple = mainClass.split('.').pop();
+    orphanSimpleCounts.set(simple, (orphanSimpleCounts.get(simple) || 0) + 1);
+  }
   for (const [mainClass, items] of orphans) {
     const info = {tool: 'none', moduleDir: '.', issues: [`无法为 ${items[0].file} 定位 Maven/Gradle 模块。`]};
-    add(info, mainClass, null, items);
+    add(info, mainClass, null, items, orphanSimpleCounts.get(mainClass.split('.').pop()) > 1);
   }
 
   return candidates.sort((a, b) => a.name.localeCompare(b.name));
@@ -452,5 +467,5 @@ async function discoverSpring(root, files, warnings = []) {
 
 module.exports = {
   discoverSpring, commandFor, buildSpringCommand: commandFor, analyzeSource,
-  settingsIncludes, stripComments, moduleLabel, idFor, posix
+  settingsIncludes, stripComments, moduleLabel, springName, idFor, posix
 };

@@ -1,9 +1,10 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const path = require('node:path');
 const {createRunner} = require('./runner');
 const {collectFiles, discoverFrontend} = require('./discovery');
-const {discoverSpring} = require('./spring');
+const {discoverSpring, springName} = require('./spring');
 const {discoverIdea} = require('./idea');
 
 function matchExisting(candidate, configs) {
@@ -19,6 +20,26 @@ function matchExisting(candidate, configs) {
       config.metadata.moduleDir === candidate.metadata.moduleDir);
   }
   return false;
+}
+
+function defaultNames(rootReal, config, duplicateSpring) {
+  const meta = config.metadata || {};
+  if (meta.nameEdited === true) return null;
+  if (config.kind === 'frontend' && typeof meta.script === 'string') {
+    return {
+      legacy: `${config.cwd} · ${meta.script}`,
+      current: config.cwd === '.' ? meta.script : `${config.cwd} · ${meta.script}`,
+    };
+  }
+  if (config.kind === 'spring' && typeof meta.mainClass === 'string' && typeof meta.moduleDir === 'string') {
+    const label = meta.moduleDir === '.' ? path.basename(rootReal) : meta.moduleDir;
+    const key = `${meta.moduleDir}\0${meta.mainClass.split('.').pop()}`;
+    return {
+      legacy: `${label} · ${meta.mainClass}`,
+      current: springName(label, meta.mainClass, duplicateSpring && duplicateSpring.has(key)),
+    };
+  }
+  return null;
 }
 
 function createApplication(storageDir) {
@@ -39,6 +60,22 @@ function createApplication(storageDir) {
     const merged = await runner.saveNew(realRoot, automatic);
     for (const error of merged.errors) {
       warnings.push(`无法自动保存配置 ${error.id || ''}：${error.message}`.trim());
+    }
+    const existing = await runner.list(realRoot);
+    const springClasses = new Map();
+    for (const item of [...candidates, ...existing.configs]) {
+      const meta = item.metadata || {};
+      if (item.kind !== 'spring' || typeof meta.mainClass !== 'string' || typeof meta.moduleDir !== 'string') continue;
+      const key = `${meta.moduleDir}\0${meta.mainClass.split('.').pop()}`;
+      if (!springClasses.has(key)) springClasses.set(key, new Set());
+      springClasses.get(key).add(meta.mainClass);
+    }
+    const duplicateSpring = new Set([...springClasses].filter(([, classes]) => classes.size > 1).map(([key]) => key));
+    for (const config of existing.configs) {
+      const names = defaultNames(realRoot, config, duplicateSpring);
+      if (!names || names.legacy === names.current || config.name !== names.legacy) continue;
+      try { await runner.save(realRoot, {...config, name: names.current}); }
+      catch (error) { warnings.push(`无法更新配置名称 ${config.id}：${error.message}`); }
     }
     const {configs, runs} = await runner.list(realRoot);
     return {

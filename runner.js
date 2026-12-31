@@ -313,8 +313,15 @@ function createRunner(storageDir, options = {}) {
       }
     }
     const index = data.configs.findIndex(existing => existing.id === config.id);
-    if (index >= 0) data.configs[index] = config;
-    else data.configs.push(config);
+    if (index >= 0) {
+      const previous = data.configs[index];
+      if (!mergeOnly && config.name !== previous.name) {
+        const meta = config.metadata && typeof config.metadata === 'object' && !Array.isArray(config.metadata)
+          ? config.metadata : {};
+        config.metadata = {...meta, nameEdited: true};
+      }
+      data.configs[index] = config;
+    } else data.configs.push(config);
     await write(rootReal, data);
     return {saved: true, config: clone(config)};
   }

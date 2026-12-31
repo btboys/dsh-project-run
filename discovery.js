@@ -90,7 +90,8 @@ async function discoverFrontend(root, files, warnings = []) {
       const issues = issue ? [issue] : [];
       if (/^-|[\u0000-\u001f\u007f]/.test(name)) issues.push('脚本名含控制字符或以短横线开头，请手动配置。');
       const key = createHash('sha256').update(JSON.stringify([dir, name])).digest('hex').slice(0, 32);
-      configs.push({id: `frontend-${key}`, kind: 'frontend', name: `${dir} · ${name}`, cwd: dir,
+      const label = dir === '.' ? name : `${dir} · ${name}`;
+      configs.push({id: `frontend-${key}`, kind: 'frontend', name: label, cwd: dir,
         command, args: ['run', name], env: {}, issues,
         metadata: {packageDir: dir, script: name, packageManager: command || null}});
     }

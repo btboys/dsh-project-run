@@ -2,7 +2,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-project-run',
   factory(require) {
     const React = require('react');
-    const {useState, useEffect, useRef, useCallback} = React;
+    const {useState, useEffect, useRef, useCallback, useMemo} = React;
     const h = React.createElement;
     const API = '/api/dsh-project-run';
 
@@ -57,8 +57,13 @@ window.__ModuleLoader__.load({
 .dpr-status-failed .dpr-dot{background:var(--dsw-alias-state-error-primary)}
 .dpr-status-stopping .dpr-dot,.dpr-status-exited .dpr-dot{background:var(--dsw-alias-state-warn-primary)}
 .dpr-kind{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dpr-content{flex:1;min-width:0;overflow:auto;padding:18px 20px;display:flex;flex-direction:column;gap:14px}
-.dpr-detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.dpr-content{flex:1;min-width:0;min-height:0;overflow:hidden;padding:18px 20px;display:flex;flex-direction:column;gap:14px}
+.dpr-content-scroll{overflow:auto}
+.dpr-content-body{flex:0 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px;scrollbar-width:none}
+.dpr-content-body::-webkit-scrollbar{display:none}
+.dpr-content-body:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px;border-radius:4px}
+.dpr-log-dock{flex:1 1 0;min-height:160px}
+.dpr-detail-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .dpr-detail-name{margin:0;font-size:16px;font-weight:650;overflow-wrap:anywhere}
 .dpr-detail-sub{display:flex;align-items:center;gap:8px;margin-top:4px;font-size:12px;color:var(--dsw-alias-label-secondary);flex-wrap:wrap}
 .dpr-detail-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -95,12 +100,26 @@ window.__ModuleLoader__.load({
 .dpr-env-val{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
 .dpr-log-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary)}
 .dpr-log-status{font-weight:400;display:inline-flex;align-items:center;gap:6px}
-.dpr-log{margin:0;padding:10px 12px;min-height:130px;max-height:280px;overflow:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;outline:none}
+.dpr-log{box-sizing:border-box;flex:1;margin:0;padding:10px 12px;min-height:130px;overflow:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;outline:none}
 .dpr-log:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}
 .dpr-log-empty{color:var(--dsw-alias-label-secondary)}
+.dpr-hl-error{color:var(--dsw-alias-state-error-primary)}
+.dpr-hl-warn{color:var(--dsw-alias-state-warn-primary)}
+.dpr-hl-success{color:var(--dsw-alias-state-success-primary)}
+.dpr-hl-keyword{color:var(--dsw-alias-brand-primary);font-weight:550}
+.dpr-hl-string{color:var(--dsw-alias-state-success-primary)}
+.dpr-hl-number{color:var(--dsw-alias-state-warn-primary)}
+.dpr-hl-muted{color:var(--dsw-alias-label-secondary)}
+.dpr-hl-comment{color:var(--dsw-alias-label-secondary);font-style:italic}
+.dpr-hl-magenta{color:color-mix(in srgb,var(--dsw-alias-brand-primary) 55%,var(--dsw-alias-state-error-primary))}
+.dpr-hl-cyan{color:color-mix(in srgb,var(--dsw-alias-brand-primary) 50%,var(--dsw-alias-state-success-primary))}
+.dpr-hl-bold{font-weight:600}
+.dpr-hl-dim{opacity:.65}
+.dpr-hl-italic{font-style:italic}
+.dpr-hl-underline{text-decoration:underline}
 .dpr-empty{padding:28px 12px;display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1.6}
 .dpr-empty strong{color:var(--dsw-alias-label-primary);font-size:14px}
-.dpr-confirm{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);font-size:12px}
+.dpr-confirm{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);font-size:12px}
 .dpr-confirm-actions{display:flex;gap:6px}
 .dpr-import{display:flex;flex-direction:column;gap:12px}
 .dpr-import-head h3{margin:0 0 4px;font-size:15px;font-weight:650}
@@ -249,6 +268,174 @@ window.__ModuleLoader__.load({
       const pad = n => String(n).padStart(2, '0');
       return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     }
+
+    // ---- log highlighting (pure; exercised by test/client-highlight.test.js) ----
+    const ANSI_SEQ_RE = /\x1b\[([0-9;:]*)m|\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[ -/]*[0-~])/g;
+    const ANSI_FG = {
+      30: 'muted', 31: 'error', 32: 'success', 33: 'warn', 34: 'keyword',
+      35: 'magenta', 36: 'cyan', 37: 'primary',
+      90: 'muted', 91: 'error', 92: 'success', 93: 'warn', 94: 'keyword',
+      95: 'magenta', 96: 'cyan', 97: 'primary',
+    };
+    const ANSI_FLAGS = {1: 'bold', 2: 'dim', 3: 'italic', 4: 'underline'};
+    const CODE_TOKEN = /(?<![:\\/])\/\/[^\n]*|\/\*[^\n]*?\*\/|"(?:\\.|[^"\\])*"|(?<![\w])'(?:\\.|[^'\\])*'(?![\w])|`(?:\\.|[^`\\])*`|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\b[A-Za-z_$][\w$]*(?:Exception|Error|Throwable)\b|\b[A-Za-z_$][\w$]*\b/g;
+    const LEVEL_ERROR = new Set(['FATAL', 'ERROR', 'SEVERE']);
+    const LEVEL_WARN = new Set(['WARN', 'WARNING']);
+    const LEVEL_INFO = new Set(['INFO']);
+    const LEVEL_DEBUG = new Set(['DEBUG', 'TRACE']);
+    const KEYWORDS = new Set(('abstract assert async await boolean break byte case catch char class const continue def default delete do else enum export extends final finally float for from function global if implements import in instanceof int interface let long native new nonlocal not null of package pass private protected public raise return short static strictfp super switch synchronized this throw throws transient try typeof undefined var void volatile while with yield true false').split(' '));
+
+    function stripAnsi(text) {
+      return text.replace(ANSI_SEQ_RE, '');
+    }
+
+    function ansi256Color(index) {
+      if (!Number.isFinite(index) || index < 0 || index > 255) return null;
+      if (index < 16) return null;
+      if (index < 232) {
+        const value = index - 16;
+        const levels = [0, 95, 135, 175, 215, 255];
+        return `rgb(${levels[Math.floor(value / 36)]}, ${levels[Math.floor(value / 6) % 6]}, ${levels[value % 6]})`;
+      }
+      const gray = 8 + (index - 232) * 10;
+      return `rgb(${gray}, ${gray}, ${gray})`;
+    }
+
+    function applyAnsi(params, state) {
+      const colon = params.includes(':');
+      const codes = params === '' ? [0] : params.split(/[;:]/).map(Number);
+      for (let i = 0; i < codes.length; i++) {
+        const code = codes[i];
+        if (code === 0) { for (const key of Object.keys(state)) delete state[key]; }
+        else if (ANSI_FG[code]) { state.fg = ANSI_FG[code]; delete state.color; }
+        else if (code === 39) { delete state.fg; delete state.color; }
+        else if (ANSI_FLAGS[code]) state[ANSI_FLAGS[code]] = true;
+        else if (code === 22) { delete state.bold; delete state.dim; }
+        else if (code === 23) delete state.italic;
+        else if (code === 24) delete state.underline;
+        else if (code === 38 || code === 48 || code === 58) {
+          const mode = codes[++i];
+          if (mode === 5) {
+            const index = codes[++i];
+            if (code === 38) {
+              delete state.fg;
+              delete state.color;
+              const color = ansi256Color(index);
+              if (color) state.color = color;
+              else if (index >= 0 && index < 16) {
+                const basic = index < 8 ? 30 + index : 90 + index - 8;
+                if (ANSI_FG[basic]) state.fg = ANSI_FG[basic];
+              }
+            }
+          } else if (mode === 2) {
+            if (colon) i += 1;
+            const r = codes[++i], g = codes[++i], b = codes[++i];
+            if (code === 38) {
+              delete state.fg;
+              delete state.color;
+              if ([r, g, b].every(value => Number.isFinite(value))) {
+                const clamp = value => Math.max(0, Math.min(255, value));
+                state.color = `rgb(${clamp(r)}, ${clamp(g)}, ${clamp(b)})`;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    function ansiClass(state) {
+      const parts = [];
+      if (state.fg) parts.push('dpr-hl-' + state.fg);
+      if (state.bold) parts.push('dpr-hl-bold');
+      if (state.dim) parts.push('dpr-hl-dim');
+      if (state.italic) parts.push('dpr-hl-italic');
+      if (state.underline) parts.push('dpr-hl-underline');
+      return parts.join(' ');
+    }
+
+    function appendToken(tokens, text, cls, color) {
+      if (!text) return;
+      const kind = cls || '';
+      const previous = tokens[tokens.length - 1];
+      if (previous && previous.cls === kind && (previous.color || '') === (color || '')) previous.text += text;
+      else tokens.push({text, cls: kind, ...(color ? {color} : {})});
+    }
+
+    function tokenClass(token, codeLike) {
+      if (token.startsWith('//') || token.startsWith('/*')) return 'dpr-hl-comment';
+      if (/^["'`]/.test(token)) return 'dpr-hl-string';
+      if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:/.test(token) || /^\d{2}:\d{2}:\d{2}/.test(token)) return 'dpr-hl-muted';
+      if (/^(?:0x[0-9a-fA-F]+|\d)/.test(token)) return 'dpr-hl-number';
+      if (/(?:Exception|Error|Throwable)$/.test(token)) return 'dpr-hl-error';
+      if (LEVEL_ERROR.has(token)) return 'dpr-hl-error';
+      if (LEVEL_WARN.has(token)) return 'dpr-hl-warn';
+      if (LEVEL_INFO.has(token)) return 'dpr-hl-success';
+      if (LEVEL_DEBUG.has(token)) return 'dpr-hl-muted';
+      if (codeLike && KEYWORDS.has(token)) return 'dpr-hl-keyword';
+      return '';
+    }
+
+    function semanticTokens(text, lineClass, codeLike) {
+      if (lineClass) return [{text, cls: lineClass}];
+      const tokens = [];
+      let last = 0;
+      CODE_TOKEN.lastIndex = 0;
+      let match;
+      while ((match = CODE_TOKEN.exec(text))) {
+        if (match.index > last) appendToken(tokens, text.slice(last, match.index), '');
+        appendToken(tokens, match[0], tokenClass(match[0], codeLike));
+        last = CODE_TOKEN.lastIndex;
+      }
+      if (last < text.length) appendToken(tokens, text.slice(last), '');
+      return tokens;
+    }
+
+    function tokenizeLogLine(line, ansiState, visible) {
+      const trimmed = visible.trim();
+      const lineClass = /^\s+at\s/.test(visible) || /^\s*\.\.\. \d+ more\s*$/.test(visible)
+        ? 'dpr-hl-muted'
+        : /^\s*(?:Caused by:\s*)?(?:[A-Za-z_$][\w$]*\.)*[A-Z][\w$]*(?:Exception|Error|Throwable)\b/.test(trimmed)
+          ? 'dpr-hl-error'
+          : /^\s*(?:\/\/|#(?:\s|$))/.test(visible) ? 'dpr-hl-comment' : '';
+      const codeLike = /[{};]|=>|\b(?:const|let|var|function|def|class|public|private|static|return|import|package)\b/.test(visible);
+      const tokens = [];
+      const flush = text => {
+        if (!text) return;
+        const cls = ansiClass(ansiState);
+        if (cls || ansiState.color) appendToken(tokens, text, cls, ansiState.color);
+        else for (const token of semanticTokens(text, lineClass, codeLike)) appendToken(tokens, token.text, token.cls);
+      };
+      let plain = '';
+      let last = 0;
+      let match;
+      ANSI_SEQ_RE.lastIndex = 0;
+      while ((match = ANSI_SEQ_RE.exec(line))) {
+        plain += line.slice(last, match.index);
+        last = ANSI_SEQ_RE.lastIndex;
+        if (match[1] !== undefined) {
+          flush(plain);
+          plain = '';
+          applyAnsi(match[1], ansiState);
+        }
+      }
+      plain += line.slice(last);
+      flush(plain);
+      return tokens;
+    }
+
+    function highlightLog(text) {
+      const ansiState = {};
+      const tokens = [];
+      const lines = text.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const visible = line.includes('\x1b') ? stripAnsi(line) : line;
+        for (const token of tokenizeLogLine(line, ansiState, visible)) appendToken(tokens, token.text, token.cls, token.color);
+        if (i < lines.length - 1) appendToken(tokens, '\n', '');
+      }
+      return tokens;
+    }
+    // ---- end log highlighting ----
 
     function PlayIcon() {
       return h('svg', {viewBox: '0 0 16 16', 'aria-hidden': true, fill: 'currentColor'},
@@ -442,6 +629,11 @@ window.__ModuleLoader__.load({
       const selected = configs.find(config => config.id === selectedId) || null;
       const run = selected ? (runs[selected.id] || {status: 'idle'}) : {status: 'idle'};
       const active = run.status === 'running' || run.status === 'stopping';
+      const logNodes = useMemo(() => log.text
+        ? highlightLog(log.text).map((token, index) => token.cls
+          ? h('span', {key: index, className: token.cls, style: token.color ? {color: token.color} : undefined}, token.text)
+          : token.color ? h('span', {key: index, style: {color: token.color}}, token.text) : token.text)
+        : null, [log.text]);
 
       const act = async (op, id, successMessage) => {
         if (!sessionId || !id || busy) return;
@@ -661,6 +853,7 @@ window.__ModuleLoader__.load({
             h('div', {className: 'dpr-confirm-actions'},
               h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', onClick: () => setConfirmDelete(null)}, '取消'),
               h('button', {type: 'button', className: 'dpr-btn dpr-btn-small dpr-btn-danger', disabled: busy === `remove:${config.id}`, onClick: () => removeSelected(config.id)}, '确认删除'))) : null,
+          h('div', {className: 'dpr-content-body', tabIndex: 0, role: 'region', 'aria-label': '配置详情'},
           h(Issues, {issues: config.issues, error: true}),
           config.notes && config.notes.length ? h('div', {className: 'dpr-notes'}, config.notes.map((message, index) => h('div', {key: index}, message))) : null,
           h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动命令'),
@@ -670,8 +863,8 @@ window.__ModuleLoader__.load({
           rows.length ? h('div', {className: 'dpr-kv'}, rows.flatMap(([key, value], index) => [
             h('div', {key: `k-${index}`, className: 'dpr-kv-key'}, key),
             h('div', {key: `v-${index}`, className: 'dpr-kv-val'}, value)])) : null,
-          h(EnvBlock, {env: config.env, show: showEnv, onToggle: () => setShowEnv(v => !v)}),
-          h('div', {className: 'dpr-field'},
+          h(EnvBlock, {env: config.env, show: showEnv, onToggle: () => setShowEnv(v => !v)})),
+          h('div', {className: 'dpr-field dpr-log-dock'},
             h('div', {className: 'dpr-log-head'},
               h('span', null, '运行输出'),
               h('span', {className: 'dpr-log-status'},
@@ -680,7 +873,7 @@ window.__ModuleLoader__.load({
                 currentRun.exitCode != null ? `退出码 ${currentRun.exitCode}` : '',
                 currentRun.endedAt ? fmtTime(currentRun.endedAt) : '')),
             h('pre', {className: 'dpr-log' + (log.text ? '' : ' dpr-log-empty'), ref: logRef, tabIndex: 0, role: 'log', 'aria-label': '运行输出'},
-              log.text || (currentRun.status === 'running' ? '正在启动，等待输出…' : '点击「运行」后在这里查看实时输出。'))));
+              log.text ? logNodes : (currentRun.status === 'running' ? '正在启动，等待输出…' : '点击「运行」后在这里查看实时输出。'))));
       };
 
       const renderImport = () => h('div', {className: 'dpr-import'},
@@ -729,7 +922,8 @@ window.__ModuleLoader__.load({
                         h('span', {className: 'dpr-kind'}, KIND[config.kind] || config.kind || '命令')),
                       config.issues && config.issues.length ? h('span', {className: 'dpr-config-warn'}, `${config.issues.length} 个待处理问题`) : null);
                   }))),
-            h('section', {className: 'dpr-content'}, tab === 'import' ? renderImport() : renderConfig()))));
+            h('section', {className: 'dpr-content' + (tab === 'import' || editing || !selected ? ' dpr-content-scroll' : '')},
+              tab === 'import' ? renderImport() : renderConfig()))));
     }
 
     function ProjectRunTrigger(props) {
