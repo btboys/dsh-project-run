@@ -1,4 +1,4 @@
 - insert:
     - id: dsh-project-run
-      name: dsh-project-run
+      name: '@~gson/dsh-project-run'
       config: {}

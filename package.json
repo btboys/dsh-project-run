@@ -1,5 +1,5 @@
 {
-  "name": "dsh-project-run",
+  "name": "@~gson/dsh-project-run",
   "version": "0.1.0",
   "description": "Configure and run coding projects from DSH: Spring Boot discovery, IDEA import, and package scripts.",
   "license": "MIT",
