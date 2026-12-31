@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@~gson/dsh-project-run',
+  id: 'dsh-project-run',
   factory(require) {
     const React = require('react');
     const {useState, useEffect, useRef, useCallback} = React;

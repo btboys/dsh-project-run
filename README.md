@@ -1,4 +1,4 @@
-# @~gson/dsh-project-run
+# dsh-project-run
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -33,7 +33,7 @@ npm ci
 
 然后在 DSH 的插件管理中选择添加本地插件目录 `dsh-project-run`，或通过 `plugin_manager` 安装该本地 bundle。插件依赖已在当前 profile 中生效后，打开目标项目所在会话，标题栏会出现运行工具栏。
 
-> npm 包名为 `@~gson/dsh-project-run`。首次 npm 发布完成后，可直接在 DSH 插件管理中安装；当前请从源码安装。
+> npm 包名为 `dsh-project-run`。首次 npm 发布完成后，可直接在 DSH 插件管理中安装；当前请从源码安装。
 
 ## 快速开始
 
