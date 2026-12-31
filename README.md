@@ -4,9 +4,17 @@
 
 类似 IDEA Run Configuration 的 DeepSeek Harness（DSH）插件：为当前编码项目发现并保存启动配置，在会话标题栏直接运行、停止、重启并查看日志。
 
-![运行配置面板](docs/screenshot.png)
+## 界面预览
 
-![会话标题栏运行工具栏与最近配置](docs/toolbar.webp)
+<p align="center">
+  <img src="docs/screenshot.png" alt="运行配置面板" width="600">
+</p>
+<p align="center"><sub>运行配置面板：配置详情与固定在底部的高亮运行输出</sub></p>
+
+<p align="center">
+  <img src="docs/toolbar.webp" alt="会话标题栏运行工具栏与最近配置" width="380">
+</p>
+<p align="center"><sub>会话标题栏运行工具栏与最近配置</sub></p>
 
 ## 功能
 
