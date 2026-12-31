@@ -6,7 +6,7 @@
 
 - Node.js >= 22
 - npm（仓库包含 `package-lock.json`）
-- DSH `^0.4.0-rc.2`
+- DSH `^0.3.0-alpha.1 || ^0.4.0-rc.1`（当前实际验证版本为 `0.4.0-rc.2`）
 
 ```bash
 npm ci

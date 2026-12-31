@@ -14,7 +14,13 @@
 
 ## 安装
 
-要求 DSH `^0.4.0-rc.2`、Node.js >= 22。
+要求 DSH `^0.3.0-alpha.1 || ^0.4.0-rc.1`、Node.js >= 22。
+
+### DSH 兼容范围
+
+- **0.4.0-rc.2**：实际运行验证（当前开发环境）。
+- **0.3.0-alpha.1 – 0.3.x**：已按 API 源码核对；插件使用的 `webServer` 路由、`agents`、`workingDirectory`、`conversation.session.header.utilities` 插槽、`sessionId` / `useDocumentPortal` 标准属性及 `dsh.client` 模块加载接口均在该版本存在。尚未在 0.3 环境做实机回归。
+- **低于 0.3.0-alpha.1**：不在支持范围内（`engines.dsh` 会拒绝）。
 
 从源码安装：
 
