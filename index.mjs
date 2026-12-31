@@ -14,16 +14,20 @@ function readJson(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let overflow = false;
     req.on('data', chunk => {
+      if (overflow) return;
       size += chunk.length;
       if (size > MAX_BODY) {
+        overflow = true;
+        chunks.length = 0;
         reject(new Error('请求内容过大。'));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (overflow) return;
       try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
       catch { reject(new Error('请求 JSON 无效。')); }
     });

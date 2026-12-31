@@ -140,13 +140,20 @@ function parseQuotedList(source) {
 }
 
 function settingsIncludes(source) {
+  const overrides = new Map();
+  const overrideRegex = /\bproject\s*\(\s*['"](:[^'"]+)['"]\s*\)\s*\.projectDir\s*=\s*(?:file\s*\(\s*(?:settingsDir\s*,\s*)?|new\s+File\s*\(\s*settingsDir\s*,\s*)?['"]([^'"]+)['"]/g;
+  for (const match of source.matchAll(overrideRegex)) {
+    const dir = path.posix.normalize(match[2].replace(/\\/g, '/').replace(/^\.\//, ''));
+    if (dir && !dir.startsWith('/') && !dir.split('/').includes('..')) overrides.set(match[1], dir);
+  }
   const result = [];
   const regex = /\binclude\s*(?:\(\s*)?((?:['"][^'"]+['"]\s*,?\s*)+)/g;
   for (const match of source.matchAll(regex)) {
     for (const raw of parseQuotedList(match[1])) {
-      const cleaned = raw.replace(/^:+/, '').replace(/:/g, '/');
+      const gradlePath = raw.startsWith(':') ? raw : `:${raw}`;
+      const cleaned = overrides.get(gradlePath) || raw.replace(/^:+/, '').replace(/:/g, '/');
       if (!cleaned || cleaned.split('/').includes('..')) continue;
-      result.push({dir: cleaned, gradlePath: raw.startsWith(':') ? raw : `:${raw}`});
+      result.push({dir: cleaned, gradlePath});
     }
   }
   return result;
@@ -229,12 +236,14 @@ function commandFor(options) {
     const settingsRoot = options.settingsRoot || moduleDir;
     const task = !options.modulePath || options.modulePath === ':' ? 'bootRun'
       : `${options.modulePath}:bootRun`;
+    if (jvmOptions.trim()) {
+      throw new Error('Gradle bootRun 不能通过命令行传入 JVM 参数，请写入 build.gradle 的 bootRun 配置，或改用 Maven 运行。');
+    }
     const settingsAbs = path.join(root, settingsRoot);
     const args = [];
     if (settingsAbs !== cwdAbs) args.push('-p', portablePath(settingsAbs));
-    args.push('--console=plain', task, `-Pspring-boot.run.main-class=${mainClass}`);
-    if (jvmOptions.trim()) args.push(`-Pspring-boot.run.jvmArguments=${jvmOptions.trim()}`);
-    if (programArgs.trim()) args.push(`-Pspring-boot.run.arguments=${programArgs.trim()}`);
+    args.push('--console=plain', task);
+    if (programArgs.trim()) args.push(`--args=${programArgs.trim()}`);
     const wrapperAbs = wrapper('gradlew');
     return {cwd, command: wrapperAbs ? relativeCommand(wrapperAbs) : 'gradle', args, env: resolvedEnv};
   }
@@ -376,6 +385,10 @@ async function discoverSpring(root, files, warnings = []) {
     if (explicit && !explicit.issue && sourceList.length === 0) {
       issues.push(`声明的启动类 ${explicit.mainClass} 未在模块生产源码中找到可执行 main 入口。`);
     }
+    if (info.tool === 'gradle' && !explicit && issues.length === 0 &&
+        new Set(sourceList.map(s => s.mainClass)).size > 1) {
+      issues.push('Gradle bootRun 不能从命令行指定启动类；模块有多个启动入口，请在 build.gradle 中声明 mainClass 或改用 Maven 运行。');
+    }
     const safeMain = mainClass || '未识别的启动类';
     let command = '', args = [], cwd = info.moduleDir, env = {};
     if (issues.length === 0 && safeMain !== '未识别的启动类') {
@@ -390,7 +403,6 @@ async function discoverSpring(root, files, warnings = []) {
     candidates.push({
       id: idFor('spring', [info.moduleDir, mainClass || safeMain]),
       kind: 'spring', name: `${label} · ${safeMain}`, cwd, command, args, env, issues,
-      ...(info.requiresSelection || info.explicit ? {} : {}),
       metadata: {
         tool: info.tool, moduleDir: info.moduleDir, modulePath: info.modulePath || null,
         settingsRoot: info.settingsRoot || null, mainClass: mainClass || null, evidence,
@@ -413,7 +425,6 @@ async function discoverSpring(root, files, warnings = []) {
       if (info.explicit && info.explicit.issue) add(info, null, info.explicit, sources);
       continue;
     }
-    if (unique.length > 1) info.requiresSelection = true;
     for (const item of unique) {
       add(info, item.mainClass, null, unique);
     }
@@ -423,7 +434,6 @@ async function discoverSpring(root, files, warnings = []) {
         candidate.notes = [`模块 ${moduleLabel(root, dir)} 发现多个启动入口，请选择要运行的配置。`];
       }
     }
-    delete info.requiresSelection;
   }
 
   const orphanSources = excludedSpringFiles.get('__none__') || [];

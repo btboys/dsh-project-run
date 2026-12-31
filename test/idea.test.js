@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {tempDir, writeFiles, JAVA_APP, POM} = require('./helpers');
 const {discoverIdea, resolveMacros} = require('../idea');
+const {discoverSpring} = require('../spring');
 
 const baseFiles = [
   'pom.xml', 'mvnw', 'app/pom.xml', 'app/app.iml',
@@ -162,11 +163,13 @@ test('Gradle module is detected from project files and bootRun is generated', as
     'gradlew': '#!/bin/sh\n',
     'service/build.gradle': 'plugins { id "org.springframework.boot" version "3.3.0" }\n',
     'service/src/main/java/com/example/Api.java': JAVA_APP('com.example', 'Api'),
-    '.run/Api.run.xml': springConfig('', {name: 'Api', module: 'service', main: 'com.example.Api', work: '$MODULE_WORKING_DIR$'}),
+    '.run/Api.run.xml': springConfig('', {name: 'Api', module: 'service', main: 'com.example.Api',
+      vm: '', program: '--server.port=8081', work: '$MODULE_WORKING_DIR$'}),
   });
   const files = ['settings.gradle', 'gradlew', 'service/build.gradle',
     'service/src/main/java/com/example/Api.java', '.run/Api.run.xml'];
-  const candidates = await discoverIdea(root, files, [], []);
+  const spring = await discoverSpring(root, files, []);
+  const candidates = await discoverIdea(root, files, spring, []);
   assert.equal(candidates.length, 1);
   const [c] = candidates;
   assert.equal(c.metadata.tool, 'gradle');
@@ -174,7 +177,55 @@ test('Gradle module is detected from project files and bootRun is generated', as
   assert.equal(c.command, '../gradlew');
   assert.ok(c.args.includes(':service:bootRun'));
   assert.ok(c.args.includes('-p', '..'));
-  assert.ok(c.args.includes('-Pspring-boot.run.main-class=com.example.Api'));
+  assert.ok(c.args.includes('--args=--server.port=8081'));
+  assert.ok(!c.args.some(arg => arg.startsWith('-Pspring-boot.run')));
+  assert.deepEqual(c.issues, []);
+});
+
+test('Gradle IDEA JVM options are reported as unsupported instead of being dropped', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'settings.gradle': "include ':service'",
+    'service/build.gradle': 'plugins { id "org.springframework.boot" version "3.3.0" }\n',
+    'service/src/main/java/com/example/Api.java': JAVA_APP('com.example', 'Api'),
+    '.run/Api.run.xml': springConfig('', {name: 'Api', module: 'service', main: 'com.example.Api',
+      work: '$MODULE_WORKING_DIR$'}),
+  });
+  const files = ['settings.gradle', 'service/build.gradle',
+    'service/src/main/java/com/example/Api.java', '.run/Api.run.xml'];
+  const spring = await discoverSpring(root, files, []);
+  const [c] = await discoverIdea(root, files, spring, []);
+  assert.equal(c.command, '');
+  assert.match(c.issues.join('\n'), /JVM 参数/);
+});
+
+test('Gradle projectDir override is honored for IDEA module task paths', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'settings.gradle': "include ':app'\nproject(':app').projectDir = file('modules/app')\n",
+    'gradlew': '#!/bin/sh\n',
+    'modules/app/build.gradle': 'plugins { id "org.springframework.boot" version "3.3.0" }\n',
+    'modules/app/src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
+    '.run/App.run.xml': springConfig('', {name: 'App', module: 'app', main: 'com.example.App',
+      vm: '', program: '', work: '$PROJECT_DIR$'}),
+  });
+  const files = ['settings.gradle', 'gradlew', 'modules/app/build.gradle',
+    'modules/app/src/main/java/com/example/App.java', '.run/App.run.xml'];
+  const spring = await discoverSpring(root, files, []);
+  const [c] = await discoverIdea(root, files, spring, []);
+  assert.equal(c.metadata.moduleDir, 'modules/app');
+  assert.equal(c.metadata.modulePath, ':app');
+  assert.ok(c.args.includes(':app:bootRun'));
+  assert.deepEqual(c.issues, []);
+});
+
+test('IDEA working directory that does not exist is reported as an issue', async () => {
+  const root = await baseProject();
+  await writeFiles(root, {'.idea/workspace.xml': `<project version="4"><component name="RunManager">${
+    springConfig('', {work: '$PROJECT_DIR$/missing'})}</component></project>`});
+  const [c] = await discoverIdea(root, baseFiles, [], []);
+  assert.match(c.issues.join('\n'), /工作目录不存在/);
+  assert.equal(c.command, '');
 });
 
 test('resolveMacros resolves known project macros and reports unknown ones', () => {

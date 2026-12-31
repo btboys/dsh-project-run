@@ -103,7 +103,6 @@ function normalizeConfig(rootReal, input, cwd) {
 function createRunner(storageDir, options = {}) {
   const graceMs = Number.isFinite(options.graceMs) ? Math.max(10, options.graceMs) : 1500;
   const runs = new Map();
-  const states = new Map();
   let queue = Promise.resolve();
   let disposed = false;
 
@@ -185,7 +184,6 @@ function createRunner(storageDir, options = {}) {
     if (run.text.length > MAX_LOG) {
       run.text = TRUNCATED + run.text.slice(run.text.length - MAX_LOG + TRUNCATED.length);
       run.truncated = true;
-      while (run.text.length > MAX_LOG + TRUNCATED.length) run.text = TRUNCATED + run.text.slice(TRUNCATED.length + 1024);
     }
   }
 
@@ -232,6 +230,7 @@ function createRunner(storageDir, options = {}) {
     } else if (path.isAbsolute(command)) {
       // Absolute executables (for example a chosen JDK) are allowed.
     }
+    if (disposed) throw new Error('插件正在卸载，无法启动配置。');
     const args = Array.isArray(config.args) ? config.args : [];
     const env = {...process.env, ...(config.env || {})};
     const run = {id: config.id, root: rootReal, status: 'running', text: '', child: null, pid: null,
@@ -248,7 +247,6 @@ function createRunner(storageDir, options = {}) {
       run.status = 'failed';
       run.error = error.message;
       run.endedAt = Date.now();
-      states.set(key, run);
       resolveDone();
       return summary(run);
     }
@@ -273,7 +271,6 @@ function createRunner(storageDir, options = {}) {
         try { process.kill(-run.pid, 'SIGKILL'); } catch {}
       }
       run.endedAt = Date.now();
-      states.set(key, run);
       resolveDone();
     };
     run.child.once('error', error => finish(null, null, error));
@@ -302,6 +299,7 @@ function createRunner(storageDir, options = {}) {
   }
 
   async function saveInternal(rootReal, input, mergeOnly = false) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('配置格式无效。');
     const data = await load(rootReal);
     const cwd = await normalizeCwd(rootReal, input.cwd);
     const config = normalizeConfig(rootReal, input, cwd);
@@ -384,7 +382,6 @@ function createRunner(storageDir, options = {}) {
       data.configs.splice(index, 1);
       await write(rootReal, data);
       runs.delete(`${rootReal}\0${id}`);
-      states.delete(`${rootReal}\0${id}`);
       return {removed: id};
     });
   }
@@ -430,18 +427,20 @@ function createRunner(storageDir, options = {}) {
   async function dispose() {
     if (disposed) return;
     disposed = true;
-    const active = [];
-    for (const run of runs.values()) {
-      if (['running', 'stopping'].includes(run.status)) {
-        run.stopRequested = true;
-        run.status = 'stopping';
-        signalLeader(run, 'SIGTERM');
-        const timer = setTimeout(() => signalTree(run, 'SIGKILL'), graceMs);
-        if (timer.unref) timer.unref();
-        active.push(run.done);
+    await exclusive(async () => {
+      const active = [];
+      for (const run of runs.values()) {
+        if (['running', 'stopping'].includes(run.status)) {
+          run.stopRequested = true;
+          run.status = 'stopping';
+          signalLeader(run, 'SIGTERM');
+          const timer = setTimeout(() => signalTree(run, 'SIGKILL'), graceMs);
+          if (timer.unref) timer.unref();
+          active.push(run.done);
+        }
       }
-    }
-    await Promise.race([Promise.all(active), delay(graceMs + 1000)]);
+      await Promise.race([Promise.all(active), delay(graceMs + 1000)]);
+    });
   }
 
   return {list, save, saveNew, remove, start, stop, restart, log, dispose};

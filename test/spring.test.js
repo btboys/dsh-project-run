@@ -44,9 +44,45 @@ test('Gradle multi-module Kotlin top-level main uses bootRun and JVM file class'
   assert.equal(candidate.cwd, '.');
   assert.equal(candidate.command, './gradlew');
   assert.ok(candidate.args.includes(':api:bootRun'));
-  assert.ok(candidate.args.includes('-Pspring-boot.run.main-class=com.example.ApiApplicationKt'));
+  assert.ok(!candidate.args.some(arg => arg.startsWith('-Pspring-boot.run')));
   assert.equal(candidate.metadata.tool, 'gradle');
   assert.deepEqual(candidate.issues, []);
+});
+
+test('Gradle projectDir override maps module to declared task path', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'settings.gradle': "include ':app'\nproject(':app').projectDir = file('modules/app')\n",
+    'gradlew': '#!/bin/sh\n',
+    'modules/app/build.gradle': "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
+    'modules/app/src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
+  });
+  const files = ['settings.gradle', 'gradlew', 'modules/app/build.gradle',
+    'modules/app/src/main/java/com/example/App.java'];
+  const candidates = await discoverSpring(root, files, []);
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].metadata.moduleDir, 'modules/app');
+  assert.equal(candidates[0].metadata.modulePath, ':app');
+  assert.ok(candidates[0].args.includes(':app:bootRun'));
+  assert.equal(candidates[0].cwd, '.');
+  assert.equal(candidates[0].command, './gradlew');
+  assert.deepEqual(candidates[0].issues, []);
+});
+
+test('Gradle module with multiple main entries is flagged instead of passing an ignored flag', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'settings.gradle': "include ':app'",
+    'app/build.gradle': "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
+    'app/src/main/java/com/example/One.java': JAVA_APP('com.example', 'One'),
+    'app/src/main/java/com/example/Two.java': JAVA_APP('com.example', 'Two'),
+  });
+  const files = ['settings.gradle', 'app/build.gradle',
+    'app/src/main/java/com/example/One.java', 'app/src/main/java/com/example/Two.java'];
+  const candidates = await discoverSpring(root, files, []);
+  assert.equal(candidates.length, 2);
+  assert.ok(candidates.every(c => c.command === ''));
+  assert.ok(candidates.every(c => /不能从命令行指定启动类/.test(c.issues.join('\n'))));
 });
 
 test('Maven explicit mainClass overrides multiple sources and resolves properties', async () => {
@@ -129,7 +165,7 @@ test('multiple executable entries in one module are marked for selection', async
   assert.ok(candidates.every(c => c.command === 'mvn'));
 });
 
-test('commandFor maps IDEA options to Maven/Gradle properties and profiles to env', () => {
+test('commandFor maps IDEA options to Maven properties and Gradle --args', () => {
   const base = {root: '/tmp/project', files: ['pom.xml', 'mvnw', 'build.gradle', 'gradlew', 'app/pom.xml', 'app/build.gradle'],
     moduleDir: 'app', mainClass: 'com.example.App', jvmOptions: '-Xmx256m -Dfoo=bar',
     programArgs: '--server.port=9090 --name="hello world"', profiles: 'dev,local', env: {A: '1'}};
@@ -141,10 +177,11 @@ test('commandFor maps IDEA options to Maven/Gradle properties and profiles to en
   assert.equal(maven.env.SPRING_PROFILES_ACTIVE, 'dev,local');
   assert.equal(maven.env.A, '1');
 
-  const gradle = commandFor({...base, tool: 'gradle', settingsRoot: '.', modulePath: ':app'});
+  const gradle = commandFor({...base, jvmOptions: '', tool: 'gradle', settingsRoot: '.', modulePath: ':app'});
   assert.equal(gradle.cwd, '.');
   assert.equal(gradle.command, './gradlew');
   assert.ok(gradle.args.includes(':app:bootRun'));
-  assert.ok(gradle.args.includes('-Pspring-boot.run.jvmArguments=-Xmx256m -Dfoo=bar'));
-  assert.ok(gradle.args.includes('-Pspring-boot.run.arguments=--server.port=9090 --name="hello world"'));
+  assert.ok(gradle.args.includes('--args=--server.port=9090 --name="hello world"'));
+  assert.ok(!gradle.args.some(arg => arg.startsWith('-Pspring-boot.run')));
+  assert.throws(() => commandFor({...base, tool: 'gradle', settingsRoot: '.', modulePath: ':app'}), /JVM 参数/);
 });

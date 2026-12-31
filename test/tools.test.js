@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const {Readable} = require('node:stream');
 const {tempDir, writeFiles} = require('./helpers');
 const {createApplication} = require('../application');
 const {createProjectRunTool, ACTIONS} = require('../tools');
@@ -121,4 +122,42 @@ test('Host entry registers project_run through the session tools service', async
   }
   assert.equal(entries.length, 1);
   assert.equal(entries[0].name, 'project_run');
+});
+
+test('Host route returns the real error for an oversize request', async () => {
+  const home = await tempDir('tool-home-');
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  let handler;
+  const disposers = [];
+  try {
+    const {apply} = await import('../index.mjs');
+    apply({
+      effect(fn) {
+        const dispose = fn();
+        if (typeof dispose === 'function') disposers.push(dispose);
+      },
+      webServer: {register: route => { handler = route.handler; return () => {}; }},
+      agents: {get: () => undefined},
+      workingDirectory: {get: () => undefined},
+      tools: {register: () => () => {}},
+    });
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+  }
+  const req = Readable.from([Buffer.alloc(2 * 1024 * 1024 + 1, 0x20)]);
+  req.method = 'POST';
+  const res = {
+    headersSent: false,
+    writeHead(status, headers) { this.status = status; this.headers = headers; },
+    end(body) { this.body = body; },
+  };
+  try {
+    await handler(req, res);
+  } finally {
+    for (const dispose of disposers.reverse()) await dispose();
+  }
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(res.body).error, '请求内容过大。');
 });

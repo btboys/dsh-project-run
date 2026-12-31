@@ -53,8 +53,6 @@ function applyMacros(raw, field, root, moduleDir) {
 }
 
 function parseDotIdeaPreferences(root, files) {
-  const imlDirs = new Map();
-  const artifactDirs = new Map();
   const pomDirs = new Set(), gradleBuildDirs = new Set(), settingsDirs = new Set();
   for (const file of files) {
     const dir = path.posix.dirname(file), name = path.posix.basename(file);
@@ -62,13 +60,14 @@ function parseDotIdeaPreferences(root, files) {
     else if (name === 'build.gradle' || name === 'build.gradle.kts') gradleBuildDirs.add(dir);
     else if (name === 'settings.gradle' || name === 'settings.gradle.kts') settingsDirs.add(dir);
   }
-  return {imlDirs, artifactDirs, pomDirs, gradleBuildDirs, settingsDirs};
+  return {pomDirs, gradleBuildDirs, settingsDirs};
 }
 
 async function buildModuleResolver(root, files, warnings) {
   const maps = parseDotIdeaPreferences(root, files);
   const fileSet = new Set(files);
   const moduleDirs = new Map();
+  const gradlePaths = new Map();
   const add = (name, dir) => {
     if (!name) return;
     if (!moduleDirs.has(name)) moduleDirs.set(name, new Set());
@@ -108,7 +107,6 @@ async function buildModuleResolver(root, files, warnings) {
   }
   for (const dir of maps.gradleBuildDirs) add(path.posix.basename(dir === '.' ? path.basename(root) : dir), dir);
   for (const dir of maps.settingsDirs) add(path.posix.basename(dir === '.' ? path.basename(root) : dir), dir);
-  for (const name of maps.imlDirs.keys()) add(name, maps.imlDirs.get(name));
 
   for (const settingsDir of maps.settingsDirs) {
     for (const name of ['settings.gradle', 'settings.gradle.kts']) {
@@ -119,6 +117,7 @@ async function buildModuleResolver(root, files, warnings) {
         for (const item of settingsIncludes(source)) {
           const dir = posix(path.posix.normalize(path.posix.join(settingsDir, item.dir)));
           if (dir.startsWith('../')) continue;
+          gradlePaths.set(dir, item.gradlePath);
           add(path.posix.basename(dir), dir);
         }
       } catch (error) { warnings.push(`无法读取 ${file}：${error.message}`); }
@@ -132,10 +131,10 @@ async function buildModuleResolver(root, files, warnings) {
     if (dirs.length > 1) return {issue: `IDEA 模块 “${name}” 对应多个目录（${dirs.join('、')}），无法自动确认。`};
     return {issue: `无法从项目文件解析 IDEA 模块 “${name}” 对应的目录。`};
   }
-  return {resolveModule, maps};
+  return {resolveModule, maps, gradlePaths};
 }
 
-function moduleBuildInfo(root, files, moduleDir, warnings) {
+function moduleBuildInfo(root, files, moduleDir, warnings, gradlePaths) {
   const fileSet = new Set(files);
   const pom = moduleDir === '.' ? 'pom.xml' : `${moduleDir}/pom.xml`;
   const gradleFiles = ['build.gradle', 'build.gradle.kts']
@@ -156,11 +155,24 @@ function moduleBuildInfo(root, files, moduleDir, warnings) {
     }
     const root = settingsRoot || moduleDir;
     let modulePath = ':';
-    if (moduleDir !== root) modulePath = `:${path.posix.relative(root, moduleDir).split('/').join(':')}`;
+    if (moduleDir !== root) {
+      modulePath = gradlePaths.get(moduleDir) || `:${path.posix.relative(root, moduleDir).split('/').join(':')}`;
+    }
     return {tool: 'gradle', moduleDir, settingsRoot: root, modulePath};
   }
   if (hasPom) return {tool: 'maven', moduleDir};
   return {issue: `模块目录 ${moduleDir || '.'} 未找到 Maven 或 Gradle 构建文件。`};
+}
+
+function gradleMainClassIssue(springCandidates, moduleDir, mainClass) {
+  const forModule = springCandidates.filter(candidate => candidate && candidate.kind === 'spring' &&
+    candidate.metadata && candidate.metadata.moduleDir === moduleDir);
+  if (forModule.some(candidate => candidate.metadata.evidence === 'build descriptor' &&
+      candidate.metadata.mainClass === mainClass)) return null;
+  const sourceMains = new Set(forModule.filter(candidate => candidate.metadata.evidence === 'source')
+    .map(candidate => candidate.metadata.mainClass));
+  if (sourceMains.size === 1 && sourceMains.has(mainClass)) return null;
+  return `Gradle bootRun 不能从命令行指定启动类 ${mainClass}；请在 build.gradle 中声明 mainClass，或确保模块生产源码只有一个该启动类。`;
 }
 
 async function discoverIdea(root, files, springCandidates = [], warnings = []) {
@@ -220,6 +232,12 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
           issues.push(`工作目录 ${workingDirectory} 不在当前项目内。`);
         } else {
           cwd = rel === '' ? '.' : posix(rel);
+          try {
+            const stat = await fs.stat(abs);
+            if (!stat.isDirectory()) issues.push(`工作目录不是目录：${workingResolved.value}。`);
+          } catch {
+            issues.push(`工作目录不存在：${workingResolved.value}。`);
+          }
         }
       }
 
@@ -294,12 +312,16 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
       };
 
       if (moduleResolution.dir) {
-        const build = moduleBuildInfo(root, files, moduleDir, warnings);
+        const build = moduleBuildInfo(root, files, moduleDir, warnings, resolver.gradlePaths);
         if (build.issue) issues.push(build.issue);
         else {
           metadata.tool = build.tool;
           metadata.modulePath = build.modulePath || null;
           metadata.settingsRoot = build.settingsRoot || null;
+          if (build.tool === 'gradle' && mainClass) {
+            const gradleIssue = gradleMainClassIssue(springCandidates || [], moduleDir, mainClass);
+            if (gradleIssue) issues.push(gradleIssue);
+          }
         }
       }
 
@@ -321,8 +343,7 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
       }
       candidates.push({
         id, kind: 'idea', name: configName, cwd, command, args, env: resultEnv,
-        issues, notes, metadata,
-        ...(springCandidates && springCandidates.length ? {} : {})
+        issues, notes, metadata
       });
     }
   }

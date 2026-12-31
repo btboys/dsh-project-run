@@ -174,6 +174,8 @@ test('save validates cwd confinement, symlinks, config fields and execution issu
   await assert.rejects(() => runner.save(root, {id: 'c', name: '', cwd: '.', command: 'x', args: [], env: {}}), /不能为空/);
   await assert.rejects(() => runner.save(root, {id: 'd', name: 'D', cwd: '.', command: 'x', args: 'not-array', env: {}}), /启动参数无效/);
   await assert.rejects(() => runner.save(root, {id: 'e', name: 'E', cwd: '.', command: 'x', args: [], env: {'1BAD': 'x'}}), /环境变量名无效/);
+  await assert.rejects(() => runner.save(root, undefined), /配置格式无效/);
+  await assert.rejects(() => runner.save(root, null), /配置格式无效/);
   await runner.save(root, {id: 'draft', name: 'Draft', cwd: '.', command: '', args: [], env: {}, issues: ['需要人工确认']});
   await assert.rejects(() => runner.start(root, 'draft'), /未解决的识别问题/);
   const draft = (await runner.list(root)).configs.find(c => c.id === 'draft');
@@ -189,4 +191,35 @@ test('dispose stops active runs', async () => {
   await waitFor(() => {
     try { process.kill(started.pid, 0); return false; } catch { return true; }
   }, 1500);
+});
+
+test('dispose waits for an in-flight start and leaves no spawned process behind', async () => {
+  const {root, runner} = await project();
+  await runner.save(root, {id: 'race', name: 'Race', cwd: '.', command: NODE, args: ['-e', sleepScript()], env: {}});
+  const realRealpath = fs.realpath;
+  let calls = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  fs.realpath = async (...args) => {
+    calls++;
+    if (calls === 2) await gate;
+    return realRealpath(...args);
+  };
+  let started = null;
+  try {
+    const startPromise = runner.start(root, 'race');
+    await waitFor(() => calls >= 2, 1000);
+    const disposePromise = runner.dispose();
+    release();
+    started = await startPromise.catch(() => null);
+    await disposePromise;
+  } finally {
+    fs.realpath = realRealpath;
+  }
+  if (started && started.pid) {
+    await waitFor(() => {
+      try { process.kill(started.pid, 0); return false; } catch { return true; }
+    }, 1500);
+  }
+  const after = await runner.list(root);
+  assert.equal(after.runs.race.status, 'idle');
 });

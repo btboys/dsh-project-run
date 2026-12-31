@@ -260,12 +260,6 @@ window.__ModuleLoader__.load({
         h('rect', {x: 3.2, y: 3.2, width: 9.6, height: 9.6, rx: 1.5}));
     }
 
-    function BugIcon() {
-      return h('svg', {viewBox: '0 0 16 16', 'aria-hidden': true, fill: 'none', stroke: 'currentColor', strokeWidth: 1.25, strokeLinecap: 'round'},
-        h('path', {d: 'M8 5.1a2.8 2.8 0 0 1 2.8 2.8v2a2.8 2.8 0 0 1-5.6 0V7.9A2.8 2.8 0 0 1 8 5.1z'}),
-        h('path', {d: 'M6.2 4.4L4.8 3M9.8 4.4l1.4-1.4M2.8 7.5h2M11.2 7.5h2M2.8 10.5h2M11.2 10.5h2M3.6 13l1.7-1.4M12.4 13l-1.7-1.4'}));
-    }
-
     function DotsIcon() {
       return h('svg', {viewBox: '0 0 16 16', 'aria-hidden': true, fill: 'currentColor'},
         h('circle', {cx: 8, cy: 3.2, r: 1.15}), h('circle', {cx: 8, cy: 8, r: 1.15}), h('circle', {cx: 8, cy: 12.8, r: 1.15}));
@@ -535,7 +529,8 @@ window.__ModuleLoader__.load({
         setError('');
         setNotice('');
         try {
-          const args = String(editing.argsText || '').split('\n').map(line => line.trim()).filter(line => line.length > 0);
+          const args = String(editing.argsText || '').split('\n').map(line => line.replace(/\r$/, ''))
+            .filter(line => line.trim().length > 0);
           const env = {};
           for (const line of String(editing.envText || '').split('\n')) {
             if (!line.trim()) continue;
@@ -934,8 +929,6 @@ window.__ModuleLoader__.load({
             disabled: !!busy || (!active && !valid),
             onClick: event => { event.stopPropagation(); if (active) stopConfig(config.id); else runConfig(config.id); }},
           active ? h(StopIcon) : h(PlayIcon)),
-          // 调试按钮暂不显示，保留实现供后续启用。
-          // h('button', {type: 'button', className: 'dpr-icon-action', title: '调试（暂不支持）', 'aria-label': '调试（暂不支持）', disabled: true}, h(BugIcon)),
           h('button', {type: 'button', className: 'dpr-icon-action', title: '编辑配置', 'aria-label': `编辑 ${config.name}`,
             onClick: event => { event.stopPropagation(); openPanel(config.id); }}, h(DotsIcon))));
       };
@@ -990,8 +983,6 @@ window.__ModuleLoader__.load({
           disabled: !selected || !!busy || (!activeSelected && !selectedValid),
           onClick: () => { if (selected) { if (activeSelected) stopConfig(selected.id); else runConfig(selected.id); } }},
         activeSelected ? h(StopIcon) : h(PlayIcon)),
-        // 调试按钮暂不显示，保留实现供后续启用。
-        // h('button', {type: 'button', className: 'dpr-toolbar-btn', title: '调试（暂不支持）', 'aria-label': '调试（暂不支持）', disabled: true}, h(BugIcon)),
         h('button', {type: 'button', className: 'dpr-toolbar-btn', title: '编辑配置', 'aria-label': '编辑配置', 'aria-haspopup': 'dialog',
           onClick: () => openPanel(selectedId)}, h(DotsIcon)));
 
