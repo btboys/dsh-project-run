@@ -4,6 +4,10 @@
 
 类似 IDEA Run Configuration 的 DeepSeek Harness（DSH）插件：为当前编码项目发现并保存启动配置，在会话标题栏直接运行、停止、重启并查看日志。
 
+![运行配置面板](docs/screenshot.png)
+
+![会话标题栏运行工具栏与最近配置](docs/toolbar.webp)
+
 ## 功能
 
 - **Spring Boot 自动配置**：静态读取生产源码的 Spring Boot `main` 入口以及 Maven/Gradle 构建文件的主类声明，按启动模块最近的构建描述自动识别 Maven 或 Gradle。Maven 使用 `spring-boot:run`，Gradle 使用 `bootRun`，优先使用项目 Wrapper。
