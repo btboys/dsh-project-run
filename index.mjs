@@ -1,12 +1,14 @@
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import application from './application.js';
+import tools from './tools.js';
 
 const {createApplication} = application;
+const {createProjectRunTool} = tools;
 const ROUTE = '/api/dsh-project-run';
 const MAX_BODY = 2 * 1024 * 1024;
 
-export const inject = ['webServer', 'agents', 'workingDirectory'];
+export const inject = ['webServer', 'agents', 'workingDirectory', 'tools'];
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
@@ -41,6 +43,8 @@ function send(res, payload) {
 export function apply(ctx) {
   const storageDir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-project-run');
   const app = createApplication(storageDir);
+
+  ctx.effect(() => ctx.tools.register(createProjectRunTool(ctx, app)), 'dsh-project-run: tools');
 
   ctx.effect(() => {
     const dispose = ctx.webServer.register({

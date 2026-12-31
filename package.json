@@ -33,6 +33,7 @@
     "index.mjs",
     "client.js",
     "application.js",
+    "tools.js",
     "discovery.js",
     "spring.js",
     "idea.js",
