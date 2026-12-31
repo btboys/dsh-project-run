@@ -1,0 +1,99 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const {tempDir, writeFiles} = require('./helpers');
+const {collectFiles, discoverFrontend} = require('../discovery');
+
+test('collectFiles skips dependencies, build output and symlinks, and includes IDEA metadata', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'package.json': '{}',
+    'node_modules/x/package.json': '{}',
+    'target/classes/App.java': 'x',
+    'src/main/java/App.java': 'x',
+    '.idea/workspace.xml': '<project/>',
+    '.idea/modules.xml': '<project/>',
+    '.idea/modules/app.iml': '<module/>',
+    '.idea/other.xml': '<x/>',
+    '.run/Demo.run.xml': '<component/>',
+    'README.md': 'not scanned',
+  });
+  const outside = await tempDir();
+  await fs.symlink(outside, path.join(root, 'linked-dir'));
+  await fs.symlink(path.join(outside, 'secret.pom'), path.join(root, 'pom.xml'));
+  const warnings = [];
+  const files = await collectFiles(root, warnings);
+  assert.ok(files.includes('package.json'));
+  assert.ok(files.includes('src/main/java/App.java'));
+  assert.ok(files.includes('.idea/workspace.xml'));
+  assert.ok(files.includes('.idea/modules.xml'));
+  assert.ok(files.includes('.idea/modules/app.iml'));
+  assert.ok(files.includes('.run/Demo.run.xml'));
+  assert.ok(!files.includes('node_modules/x/package.json'));
+  assert.ok(!files.includes('target/classes/App.java'));
+  assert.ok(!files.includes('.idea/other.xml'));
+  assert.ok(!files.includes('pom.xml'));
+  assert.ok(!files.includes('linked-dir/secret.pom'));
+  assert.deepEqual(warnings, []);
+});
+
+test('frontend discovers every script in every package and infers package managers', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'package.json': JSON.stringify({packageManager: 'pnpm@9.1.0', scripts: {dev: 'vite', custom: 'node task.cjs'}}),
+    'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+    'apps/web/package.json': JSON.stringify({scripts: {dev: 'vite', build: 'vite build'}}),
+    'apps/admin/package.json': JSON.stringify({scripts: {dev: 'vite --port 4000'}}),
+    'tools/yarn/package.json': JSON.stringify({scripts: {start: 'node app.js'}}),
+    'tools/yarn/yarn.lock': '',
+    'tools/npm/package.json': JSON.stringify({scripts: {serve: 'http-server'}}),
+    'tools/npm/package-lock.json': '{}',
+  });
+  const files = await collectFiles(root, []);
+  const candidates = await discoverFrontend(root, files, []);
+  const names = candidates.map(c => c.name);
+  assert.ok(names.includes('. · dev'));
+  assert.ok(names.includes('. · custom'));
+  assert.ok(names.includes('apps/web · dev'));
+  assert.ok(names.includes('apps/web · build'));
+  assert.ok(names.includes('apps/admin · dev'));
+  assert.ok(names.includes('tools/yarn · start'));
+  assert.ok(names.includes('tools/npm · serve'));
+  const webDev = candidates.find(c => c.name === 'apps/web · dev');
+  assert.equal(webDev.cwd, 'apps/web');
+  assert.equal(webDev.command, 'pnpm');
+  assert.deepEqual(webDev.args, ['run', 'dev']);
+  assert.equal(webDev.metadata.packageDir, 'apps/web');
+  assert.equal(webDev.metadata.script, 'dev');
+  assert.equal(candidates.find(c => c.name === 'tools/yarn · start').command, 'yarn');
+  assert.equal(candidates.find(c => c.name === 'tools/npm · serve').command, 'npm');
+  assert.ok(candidates.every(c => c.issues.length === 0));
+  assert.deepEqual(candidates.slice(0, 2).map(c => c.args[1]), ['dev', 'dev']);
+});
+
+test('frontend reports unsupported managers, conflicts and invalid manifests', async () => {
+  const root = await tempDir();
+  await writeFiles(root, {
+    'bun/package.json': JSON.stringify({scripts: {dev: 'vite'}}),
+    'bun/bun.lock': '',
+    'conflict/package.json': JSON.stringify({packageManager: 'npm@10.0.0', scripts: {start: 'node app.js'}}),
+    'conflict/yarn.lock': '',
+    'bad/package.json': '{ not json',
+    'empty/package.json': JSON.stringify({scripts: {blank: '   ', real: 'node run.js'}}),
+  });
+  const warnings = [];
+  const files = await collectFiles(root, warnings);
+  const candidates = await discoverFrontend(root, files, warnings);
+  const bun = candidates.find(c => c.cwd === 'bun');
+  assert.equal(bun.command, '');
+  assert.match(bun.issues.join('\n'), /暂不支持 Bun/);
+  const conflict = candidates.find(c => c.cwd === 'conflict');
+  assert.equal(conflict.command, '');
+  assert.match(conflict.issues.join('\n'), /线索冲突/);
+  assert.equal(candidates.some(c => c.cwd === 'empty' && c.args[1] === 'blank'), false);
+  assert.equal(candidates.find(c => c.cwd === 'empty' && c.args[1] === 'real').command, 'npm');
+  assert.ok(warnings.some(w => w.includes('bad/package.json') && w.includes('JSON 格式无效')));
+});

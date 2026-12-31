@@ -1,0 +1,77 @@
+# dsh-project-run
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+类似 IDEA Run Configuration 的 DeepSeek Harness（DSH）插件：为当前编码项目发现并保存启动配置，在会话标题栏直接运行、停止、重启并查看日志。
+
+## 功能
+
+- **Spring Boot 自动配置**：静态读取生产源码的 Spring Boot `main` 入口以及 Maven/Gradle 构建文件的主类声明，按启动模块最近的构建描述自动识别 Maven 或 Gradle。Maven 使用 `spring-boot:run`，Gradle 使用 `bootRun`，优先使用项目 Wrapper。
+- **IDEA Spring Boot 导入**：读取 `.run/*.run.xml`、`.idea/runConfigurations/*.xml`、`.idea/workspace.xml` 中的 `SpringBootApplicationConfigurationType` 配置，预览启动类、模块、JDK、Profile、JVM 参数、程序参数、工作目录、环境变量和启动前任务。无法解析的宏、模块、JDK、构建工具或不支持的启动前任务会列为问题，不会静默丢弃。
+- **前端脚本自动配置**：读取各子包 `package.json` 的 `scripts`，按包目录生成配置；优先读取 `packageManager`，其次根据锁文件选择 npm/pnpm/Yarn。
+- **类 IDEA 工具栏**：会话标题栏运行工具栏支持配置选择、最近配置、全部配置、快捷运行/停止和打开配置面板。每个配置项提供运行、编辑操作；调试入口暂不显示。
+- **显式执行**：在面板中手动运行、停止、重启，查看 stdout/stderr 和退出状态。同一配置不能重复启动，停止时终止该次运行的进程树。不同配置可并行。
+
+## 安装
+
+要求 DSH `^0.4.0-rc.2`、Node.js >= 22。
+
+从源码安装：
+
+```bash
+git clone https://github.com/btboys/dsh-project-run.git
+cd dsh-project-run
+npm ci
+```
+
+然后在 DSH 的插件管理中选择添加本地插件目录 `dsh-project-run`，或通过 `plugin_manager` 安装该本地 bundle。插件依赖已在当前 profile 中生效后，打开目标项目所在会话，标题栏会出现运行工具栏。
+
+> npm 包名为 `dsh-project-run`。首次 npm 发布完成后，可直接在 DSH 插件管理中安装；当前请从源码安装。
+
+## 快速开始
+
+1. 打开目标项目所在的 DSH 会话。
+2. 点击标题栏配置选择器 →「编辑配置…」→「扫描项目」。
+3. 面板会列出 IDEA 导入、Spring Boot 自动发现和前端脚本候选；无阻塞问题的确定入口自动保存。
+4. 选择配置，在面板中点击「运行」，或关闭面板后在工具栏点击绿色三角形快捷运行。
+5. 配置运行中时，工具栏绿色三角形会变为停止方块，点击即可停止；点击提示中的「查看日志」可打开对应配置和实时输出。
+
+## 使用语义
+
+- 配置保存在 `DSH_HOME/dsh-project-run/projects/<项目路径哈希>.json`，按项目根目录隔离，不写入 IDEA 原文件。环境变量值随配置保存在本机私有文件中，预览默认遮蔽。
+- 扫描只读取项目文件，不安装依赖、不运行脚本或构建工具，也不自动启动服务。
+- 无阻塞问题的确定入口在扫描时自动保存；重复扫描不复制配置，不覆盖用户修改，也不覆盖 IDEA 导入的设置。有多个入口的模块只列出候选，由用户选择；有问题或无法映射的条目可先保存为草稿，编辑补全并明确确认清除问题后才能运行。
+- 运行使用 `spawn(..., {shell:false})`，工作目录限制在当前项目内。相对路径命令按工作目录解析；裸命令从 PATH 查找。停止先向进程组长发送 SIGTERM，必要时再清理整个进程组，不匹配或结束其他会话的进程。
+- 插件卸载时会停止自身启动的进程树，不删除已保存配置。
+- 首版不包含断点调试（调试按钮暂不显示）、远程主机运行、SSH 部署、自动启动或启动前任务执行。
+
+## 开发与测试
+
+```bash
+npm ci
+npm test
+```
+
+测试使用临时目录、假 Wrapper 和无害的 Node 进程，不依赖真实 Spring Boot、Maven、Gradle 或远程服务。
+
+## 目录结构
+
+| 文件 | 职责 |
+| --- | --- |
+| `index.mjs` | DSH Host 入口，注册当前会话的项目路由 |
+| `application.js` | 扫描流程编排、候选合并与操作分发 |
+| `discovery.js` | 静态文件收集与 `package.json` 脚本发现 |
+| `spring.js` | Spring Boot 入口发现、Maven/Gradle 识别与命令映射 |
+| `idea.js` | IDEA Spring Boot 运行配置导入与宏解析 |
+| `runner.js` | 本地配置存储、进程启动/停止、日志与清理 |
+| `xml.js` | 受限 XML 解析辅助 |
+| `client.js` | 会话标题栏工具栏、运行菜单与配置面板 |
+| `test/` | Node.js 单元与集成测试 |
+
+## 参与贡献
+
+欢迎提交 Issue 和 Pull Request。开发约定、测试要求和提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私密报告。
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。

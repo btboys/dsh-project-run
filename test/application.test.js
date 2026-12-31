@@ -1,0 +1,144 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const {tempDir, writeFiles, JAVA_APP, POM} = require('./helpers');
+const {createApplication} = require('../application');
+
+const NODE = process.execPath;
+
+async function waitFor(fn, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await fn();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  throw new Error('waitFor timed out');
+}
+
+test('scan auto-saves discovery results, does not execute project code, and is idempotent', async (t) => {
+  const root = await tempDir('app-project-');
+  const storage = await tempDir('app-store-');
+  const marker = path.join(root, 'executed.txt');
+  await writeFiles(root, {
+    'package.json': JSON.stringify({
+      packageManager: 'pnpm@9.0.0',
+      scripts: {dev: `node -e "require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')"`, custom: 'node -e "console.log(1)"'},
+    }),
+    'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+    'packages/web/package.json': JSON.stringify({scripts: {dev: 'vite'}}),
+    'mvnw': '#!/bin/sh\necho "FAKE MVN $@"\nprintf ran > executed-by-mvn\nexit 0\n',
+    'pom.xml': POM,
+    'src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
+  });
+  await fs.chmod(path.join(root, 'mvnw'), 0o755);
+  const app = createApplication(storage);
+  t.after(() => app.dispose());
+  const result = await app.dispatch(root, {op: 'scan'});
+  assert.equal(result.candidates.filter(c => c.kind === 'frontend').length, 3);
+  assert.equal(result.candidates.filter(c => c.kind === 'spring').length, 1);
+  assert.ok(result.added.length >= 3);
+  assert.equal(result.configs.length, result.added.length);
+  assert.ok(result.candidates.every(c => c.saved === true));
+  await assert.rejects(() => fs.access(marker), /ENOENT/);
+  await assert.rejects(() => fs.access(path.join(root, 'executed-by-mvn')), /ENOENT/);
+
+  const web = result.configs.find(c => c.metadata && c.metadata.script === 'dev' && c.cwd === 'packages/web');
+  assert.equal(web.command, 'pnpm');
+  assert.equal(web.args[1], 'dev');
+  const spring = result.configs.find(c => c.kind === 'spring');
+  assert.equal(spring.command, './mvnw');
+  assert.ok(spring.args.includes('-Dspring-boot.run.main-class=com.example.App'));
+
+  const modified = await app.dispatch(root, {op: 'save', config: {...spring, name: 'My Orders', env: {SERVER_PORT: '9090'}}});
+  assert.equal(modified.saved, true);
+  const second = await app.dispatch(root, {op: 'scan'});
+  assert.equal(second.configs.length, result.configs.length);
+  assert.equal(second.added.length, 0);
+  const preserved = second.configs.find(c => c.id === spring.id);
+  assert.equal(preserved.name, 'My Orders');
+  assert.deepEqual(preserved.env, {SERVER_PORT: '9090'});
+
+  const started = await app.dispatch(root, {op: 'start', id: spring.id});
+  assert.equal(started.status, 'running');
+  await waitFor(async () => (await app.dispatch(root, {op: 'list'})).runs[spring.id].status === 'exited');
+  const log = await app.dispatch(root, {op: 'log', id: spring.id});
+  assert.match(log.text, /FAKE|ran/);
+  assert.equal(log.exitCode, 0);
+});
+
+test('IDEA configuration wins over matching Spring auto-discovery and configs stay isolated per project', async (t) => {
+  const root = await tempDir('idea-project-');
+  const other = await tempDir('other-project-');
+  const storage = await tempDir('app-store-');
+  await writeFiles(root, {
+    'pom.xml': POM,
+    'mvnw': '#!/bin/sh\nexit 0\n',
+    'app/pom.xml': POM,
+    'app/app.iml': '<module type="JAVA_MODULE" version="4"><component name="NewModuleRootManager"><content url="file://$PROJECT_DIR$/app" /></component></module>',
+    'app/src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
+    '.idea/workspace.xml': `<project version="4"><component name="RunManager">
+      <configuration name="Orders IDEA" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+        <module name="app" /><option name="SPRING_BOOT_MAIN_CLASS" value="com.example.App" />
+        <option name="ACTIVE_PROFILES" value="dev" /><option name="PROGRAM_PARAMETERS" value="--server.port=9090" />
+        <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/app" />
+        <envs><env name="ORDER_MODE" value="idea" /></envs>
+        <method v="2"><option name="Make" enabled="true" /></method>
+      </configuration>
+    </component></project>`,
+  });
+  await fs.chmod(path.join(root, 'mvnw'), 0o755);
+  await writeFiles(other, {'package.json': JSON.stringify({scripts: {start: 'node server.js'}}), 'package-lock.json': '{}'});
+  const app = createApplication(storage);
+  t.after(() => app.dispose());
+  const result = await app.dispatch(root, {op: 'scan'});
+  assert.equal(result.configs.length, 1);
+  const saved = result.configs[0];
+  assert.equal(saved.kind, 'idea');
+  assert.equal(saved.name, 'Orders IDEA');
+  assert.equal(saved.env.ORDER_MODE, 'idea');
+  assert.equal(saved.env.SPRING_PROFILES_ACTIVE, 'dev');
+  const ideaCandidate = result.candidates.find(c => c.kind === 'idea');
+  const springCandidate = result.candidates.find(c => c.kind === 'spring');
+  assert.equal(ideaCandidate.saved, true);
+  assert.equal(springCandidate.saved, true);
+  assert.equal(result.candidates.filter(c => c.kind === 'spring').length, 1);
+
+  const otherResult = await app.dispatch(other, {op: 'scan'});
+  assert.equal(otherResult.configs.length, 1);
+  assert.equal(otherResult.configs[0].kind, 'frontend');
+  assert.equal(otherResult.configs[0].name, '. · start');
+  const rootAgain = await app.dispatch(root, {op: 'list'});
+  assert.equal(rootAgain.configs.length, 1);
+  assert.equal(rootAgain.configs[0].id, saved.id);
+});
+
+test('candidate with unresolved IDEA prerequisites is listed but not auto-saved until explicitly saved as draft', async (t) => {
+  const root = await tempDir('draft-project-');
+  const storage = await tempDir('app-store-');
+  await writeFiles(root, {
+    'pom.xml': POM,
+    '.run/Broken.run.xml': `<component name="ProjectRunConfigurationManager"><configuration name="Broken" type="SpringBootApplicationConfigurationType" factoryName="Spring Boot">
+      <module name="missing" /><option name="SPRING_BOOT_MAIN_CLASS" value="com.example.App" />
+      <method v="2"><option name="RunConfigurationTask" enabled="true" /></method>
+    </configuration></component>`,
+  });
+  const app = createApplication(storage);
+  t.after(() => app.dispose());
+  const scanned = await app.dispatch(root, {op: 'scan'});
+  assert.equal(scanned.configs.length, 0);
+  assert.equal(scanned.candidates.length, 1);
+  const candidate = scanned.candidates[0];
+  assert.equal(candidate.saved, false);
+  assert.equal(candidate.command, '');
+  assert.ok(candidate.issues.length >= 2);
+  const saved = await app.dispatch(root, {op: 'save', config: candidate});
+  assert.equal(saved.saved, true);
+  assert.ok(saved.config.issues.length >= 2);
+  const listed = await app.dispatch(root, {op: 'list'});
+  assert.equal(listed.configs.length, 1);
+  await assert.rejects(() => app.dispatch(root, {op: 'start', id: candidate.id}), /识别问题/);
+});

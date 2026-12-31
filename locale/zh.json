@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "项目运行配置",
+    "description": "类似 IDEA Run Configuration 的 DSH 项目启动工具栏：从当前项目的 Spring Boot 生产源码、Maven/Gradle 构建文件、IDEA Spring Boot 配置和 package.json scripts 发现启动入口，保存为可编辑的本机配置。会话标题栏的配置选择器可选择并快捷运行，三点菜单打开配置面板，可手动启动、停止、重启并查看实时输出。扫描不会安装依赖或执行项目代码；不含断点调试、远程部署和自动启动。"
+  }
+}

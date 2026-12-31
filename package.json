@@ -1,0 +1,68 @@
+{
+  "name": "dsh-project-run",
+  "version": "0.1.0",
+  "description": "Configure and run coding projects from DSH: Spring Boot discovery, IDEA import, and package scripts.",
+  "license": "MIT",
+  "author": "夏悸 <wmails@126.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/btboys/dsh-project-run.git"
+  },
+  "homepage": "https://github.com/btboys/dsh-project-run#readme",
+  "bugs": {
+    "url": "https://github.com/btboys/dsh-project-run/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "run-configuration",
+    "spring-boot",
+    "maven",
+    "gradle",
+    "frontend"
+  ],
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "client.js",
+    "application.js",
+    "discovery.js",
+    "spring.js",
+    "idea.js",
+    "runner.js",
+    "xml.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": "^0.4.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "dependencies": {
+    "saxes": "6.0.0"
+  }
+}

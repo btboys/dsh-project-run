@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Project run configurations",
+    "description": "An IDEA-style run toolbar for DSH projects. Discover Spring Boot production main classes, Maven or Gradle modules, IDEA Spring Boot run configurations, and package.json scripts, then save them as editable local run configurations. Pick a configuration and run it from the session-header toolbar; the three-dot menu opens the configuration panel for starting, stopping, restarting, editing, and reading output. Scanning neither installs dependencies nor executes project code. No debugger, remote deployment, or automatic startup."
+  }
+}
