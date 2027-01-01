@@ -9,6 +9,42 @@ const {createApplication} = require('../application');
 
 const NODE = process.execPath;
 
+test('IDEA profiles remain independent across scans, reordering and late imports', async t => {
+  const root = await tempDir();
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  await writeFiles(root, {
+    'app/pom.xml': POM, 'app/app.iml': '<module/>',
+    'app/src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
+  });
+  const scan = async names => {
+    await writeFiles(root, {'.idea/workspace.xml': `<project><component name="RunManager">${names.map(name => `
+      <configuration name="${name}" type="SpringBootApplicationConfigurationType">
+        <module name="app"/><option name="SPRING_BOOT_MAIN_CLASS" value="com.example.App"/>
+        <option name="ACTIVE_PROFILES" value="${name}"/>
+        ${name === 'draft' ? '<method><option name="Unknown"/></method>' : ''}
+      </configuration>`).join('')}</component></project>`});
+    return app.scan(root);
+  };
+  const names = ['dev', 'test', 'local', 'draft'];
+  const first = await scan(names);
+  assert.deepEqual(first.configs.map(c => c.env.SPRING_PROFILES_ACTIVE).sort(), ['dev', 'local', 'test']);
+  assert.equal(first.candidates.find(c => c.name === 'draft').saved, false);
+  const original = first.configs[0];
+  await app.dispatch(root, {op: 'remove', id: original.id});
+  await app.dispatch(root, {op: 'save', config: {...original, id: 'idea-legacy', name: 'Custom'}});
+  const again = await scan(names.reverse());
+  assert.deepEqual(again.added, []);
+  assert.equal(again.configs.find(c => c.id === 'idea-legacy').name, 'Custom');
+  assert.equal(again.candidates.find(c => c.id === original.id).saved, true);
+  for (const c of again.configs) await app.dispatch(root, {op: 'remove', id: c.id});
+  const [auto] = (await scan([])).configs;
+  assert.equal(auto.kind, 'spring');
+  const late = await scan(['dev']);
+  assert.equal(late.added.length, 1);
+  assert.deepEqual(late.configs.find(c => c.id === auto.id), auto);
+});
+
 async function waitFor(fn, timeout = 5000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -68,6 +104,9 @@ test('scan auto-saves discovery results, does not execute project code, and is i
   const log = await app.dispatch(root, {op: 'log', id: spring.id});
   assert.match(log.text, /FAKE|ran/);
   assert.equal(log.exitCode, 0);
+  const next = await app.dispatch(root, {op: 'log', id: spring.id, runId: log.runId, cursor: log.cursor});
+  assert.equal(next.text, '');
+  assert.equal(next.reset, false);
 });
 
 test('IDEA configuration wins over matching Spring auto-discovery and configs stay isolated per project', async (t) => {

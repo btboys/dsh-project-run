@@ -2,25 +2,10 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const {createRunner} = require('./runner');
+const {createRunner, matchExisting} = require('./runner');
 const {collectFiles, discoverFrontend} = require('./discovery');
 const {discoverSpring, springName} = require('./spring');
 const {discoverIdea} = require('./idea');
-
-function matchExisting(candidate, configs) {
-  if (configs.some(config => config.id === candidate.id)) return true;
-  if (candidate.kind === 'frontend' && candidate.metadata && candidate.metadata.script) {
-    return configs.some(config => config.kind === 'frontend' && config.cwd === candidate.cwd &&
-      config.metadata && config.metadata.script === candidate.metadata.script);
-  }
-  if (['spring', 'idea'].includes(candidate.kind) && candidate.metadata &&
-      candidate.metadata.mainClass && candidate.metadata.moduleDir) {
-    return configs.some(config => ['spring', 'idea'].includes(config.kind) && config.metadata &&
-      config.metadata.mainClass === candidate.metadata.mainClass &&
-      config.metadata.moduleDir === candidate.metadata.moduleDir);
-  }
-  return false;
-}
 
 function defaultNames(rootReal, config, duplicateSpring) {
   const meta = config.metadata || {};
@@ -87,7 +72,7 @@ function createApplication(storageDir) {
     };
   }
 
-  async function dispatch(root, request) {
+  async function dispatch(root, request, filterLog) {
     if (!request || typeof request !== 'object' || typeof request.op !== 'string') {
       throw new Error('无效的运行配置请求。');
     }
@@ -99,12 +84,12 @@ function createApplication(storageDir) {
     switch (op) {
       case 'list': return runner.list(root);
       case 'scan': return scan(root);
-      case 'save': return runner.save(root, request.config);
+      case 'save': return runner.save(root, request.config, request.patchExisting === true);
       case 'remove': return runner.remove(root, needId());
       case 'start': return runner.start(root, needId());
       case 'stop': return runner.stop(root, needId());
       case 'restart': return runner.restart(root, needId());
-      case 'log': return runner.log(root, needId());
+      case 'log': return runner.log(root, needId(), filterLog, request);
       default: throw new Error(`不支持的运行配置操作：${op}`);
     }
   }

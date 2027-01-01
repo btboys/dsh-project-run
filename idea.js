@@ -199,7 +199,6 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
       node.attrs.type === 'SpringBootApplicationConfigurationType' ||
       /SpringBootApplicationConfigurationType$/.test(node.attrs.type || '') ||
       node.attrs.factoryName === 'Spring Boot');
-    let index = 0;
     for (const config of configs) {
       if (config.attrs.default === 'true') continue;
       const configName = config.attrs.name || '未命名 IDEA 配置';
@@ -211,8 +210,8 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
       if (!mainClass) issues.push('IDEA 配置未指定 Spring Boot 启动类。');
       if (!moduleName) issues.push('IDEA 配置未指定模块。');
 
-      const signature = [configName, moduleName, mainClass, optionValue(config, 'ACTIVE_PROFILES') || '',
-        optionValue(config, 'VM_PARAMETERS') || '', optionValue(config, 'PROGRAM_PARAMETERS') || ''].join('|');
+      const signature = JSON.stringify([configName, moduleName, mainClass, optionValue(config, 'ACTIVE_PROFILES') || '',
+        optionValue(config, 'VM_PARAMETERS') || '', optionValue(config, 'PROGRAM_PARAMETERS') || '']);
       if (seen.has(signature)) continue;
       seen.add(signature);
 
@@ -302,7 +301,7 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
         }
       }
 
-      const id = idFor('idea', [file, configName, index++]);
+      const id = idFor('idea', [file, signature]);
       const metadata = {
         sourceFile: file, configName, moduleName, moduleDir, mainClass: mainClass || null,
         tool: null, modulePath: null, settingsRoot: null, jdk, jdkDisplay,

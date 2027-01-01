@@ -9,6 +9,73 @@ const {createProjectRunTool, ACTIONS} = require('../tools');
 
 const SIGNAL = new AbortController().signal;
 
+test('tool masks launch secrets after rotation and rejects placeholder writes', async t => {
+  const root = await tempDir();
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  const tool = createProjectRunTool({workingDirectory: {get: () => root}}, app);
+  const call = (action, data) => tool.execute({action, ...data}, {agent: {session: {}}});
+  const {config: {id}} = await call('save', {config: {name: 'Demo', command: process.execPath,
+    env: {KEY: 'fixture-env'}, args: ['-e', 'console.log("ready", process.env.KEY, process.argv[1]); console.error("Authorization: Bearer fixture-auth")', '--', '--token=fixture-arg']}});
+  await call('start', {id});
+  await waitFor(async () => (await call('list')).runs[id].status === 'exited');
+  const save = env => call('save', {config: {id, env}});
+  const stored = async () => (await app.dispatch(root, {op: 'list'})).configs[0].env;
+  await save({KEY: 'replacement'});
+  await assert.rejects(save({KEY: '[REDACTED]'}), /占位符/);
+  await assert.rejects(call('save', {config: {id, args: ['--token=****']}}), /占位符/);
+  assert.deepEqual(await stored(), {KEY: 'replacement'});
+  await save({});
+  assert.deepEqual(await stored(), {});
+  const log = await call('log', {id});
+  assert.match(log.text, /ready/);
+  assert.doesNotMatch(JSON.stringify(log), /fixture-/);
+  assert.doesNotMatch(tool.output.render({}, log)[0].text, /fixture-/);
+  assert.match((await app.dispatch(root, {op: 'log', id})).text, /fixture-env/);
+});
+
+test('tool hides spawn errors and rejected input details', async t => {
+  const root = await tempDir();
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  const tool = createProjectRunTool({workingDirectory: {get: () => root}}, app);
+  const call = args => tool.execute(args, {agent: {session: {}}});
+  const {config: {id}} = await call({action: 'save', config: {name: 'Missing', command: './fixture-missing'}});
+  for (const action of ['start', 'log', 'stop', 'restart']) {
+    assert.doesNotMatch(JSON.stringify(await call({action, id})), /fixture-/);
+  }
+  await assert.rejects(call({action: 'save', config: {id, cwd: 'fixture-dir'}}), e => !e.message.includes('fixture-'));
+});
+
+test('tool exposes configuration summaries only and preserves hidden fields on rename', async t => {
+  const root = await tempDir();
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  const tool = createProjectRunTool({workingDirectory: {get: () => root}}, app);
+  const call = (action, config) => tool.execute({action, config}, {agent: {session: {}}});
+  const input = {name: 'Local', command: 'java', env: {KEY: 'fixture-env'},
+    args: ['-Ddb.password=fixture-jvm', '--token', 'fixture-token'],
+    metadata: {nested: {value: 'fixture-meta'}}, issues: ['fixture-issue']};
+  await writeFiles(root, {'.run/demo.run.xml': `<component><configuration name="Demo" type="SpringBootApplicationConfigurationType">
+    <envs><env name="KEY" value="fixture-candidate"/></envs></configuration></component>`});
+  const saved = await call('save', input);
+  const scan = await call('scan');
+  assert.deepEqual(scan.candidates[0].envKeys, ['KEY']);
+  await assert.rejects(call('save', scan.candidates[0]), /摘要/);
+  await assert.rejects(call('save', {...saved.config, id: 'missing'}), /找不到/);
+  for (const result of [saved, scan, await call('list')]) {
+    assert.doesNotMatch(JSON.stringify(result), /fixture-/);
+    assert.doesNotMatch(tool.output.render({}, result)[0].text, /fixture-/);
+  }
+  await call('save', {...saved.config, name: 'Renamed'});
+  await call('save', {id: saved.config.id, name: 'Again'});
+  const [actual] = (await app.dispatch(root, {op: 'list'})).configs;
+  assert.equal(actual.name, 'Again');
+  for (const key of ['env', 'args', 'issues']) assert.deepEqual(actual[key], input[key]);
+  assert.deepEqual(actual.metadata.nested, input.metadata.nested);
+  assert.equal(Object.hasOwn(actual, 'envKeys'), false);
+});
+
 async function waitFor(fn, timeout = 5000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -115,13 +182,35 @@ test('Host entry registers project_run through the session tools service', async
     };
     apply(ctx);
     entries = registered;
-    for (const dispose of disposers.reverse()) dispose();
+    for (const dispose of disposers.reverse()) await dispose();
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = previous;
   }
   assert.equal(entries.length, 1);
   assert.equal(entries[0].name, 'project_run');
+});
+
+test('Host unload unregisters the route and waits for application shutdown', async t => {
+  const events = [];
+  let finish;
+  const stopped = new Promise(resolve => { finish = resolve; });
+  t.mock.method(require('../application.js'), 'createApplication', () => ({
+    dispose() { events.push('shutdown'); return stopped; },
+  }));
+  const {apply} = await import('../index.mjs?unload');
+  const disposers = [];
+  apply({
+    effect(fn) { disposers.push(fn()); },
+    webServer: {register: () => () => events.push('unregister')},
+    tools: {register: () => () => {}},
+  });
+  const unload = Promise.all(disposers.map(dispose => dispose())).then(() => events.push('done'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ['unregister', 'shutdown']);
+  finish();
+  await unload;
+  assert.deepEqual(events, ['unregister', 'shutdown', 'done']);
 });
 
 test('Host route returns the real error for an oversize request', async () => {

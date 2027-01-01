@@ -74,12 +74,33 @@ test('frontend discovers every script in every package and infers package manage
   assert.deepEqual(candidates.slice(0, 2).map(c => c.args[1]), ['dev', 'dev']);
 });
 
+test('frontend inherits declarations, warns once for stale locks and respects child overrides', async () => {
+  const root = await tempDir();
+  const scripts = {dev: 'vite'};
+  await writeFiles(root, {
+    'package.json': JSON.stringify({packageManager: 'pnpm@9.0.0'}),
+    'yarn.lock': '',
+    'apps/a/package.json': JSON.stringify({scripts}),
+    'apps/b/package.json': JSON.stringify({scripts}),
+    'apps/c/package.json': JSON.stringify({scripts, packageManager: 'npm@10'}),
+    'apps/d/package.json': JSON.stringify({scripts, packageManager: 'bun@1'}),
+  });
+  const warnings = [];
+  const configs = await discoverFrontend(root, await collectFiles(root), warnings);
+  assert.deepEqual(configs.map(c => c.command), ['pnpm', 'pnpm', 'npm', '']);
+  for (const config of configs.slice(0, 3)) assert.deepEqual(config.issues, []);
+  assert.match(configs[3].issues[0], /不受支持/);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /yarn\.lock.*pnpm/);
+});
+
 test('frontend reports unsupported managers, conflicts and invalid manifests', async () => {
   const root = await tempDir();
   await writeFiles(root, {
     'bun/package.json': JSON.stringify({scripts: {dev: 'vite'}}),
     'bun/bun.lock': '',
-    'conflict/package.json': JSON.stringify({packageManager: 'npm@10.0.0', scripts: {start: 'node app.js'}}),
+    'conflict/package.json': JSON.stringify({scripts: {start: 'node app.js'}}),
+    'conflict/package-lock.json': '',
     'conflict/yarn.lock': '',
     'bad/package.json': '{ not json',
     'empty/package.json': JSON.stringify({scripts: {blank: '   ', real: 'node run.js'}}),

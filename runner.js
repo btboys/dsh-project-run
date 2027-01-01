@@ -100,16 +100,43 @@ function normalizeConfig(rootReal, input, cwd) {
   return config;
 }
 
+function matchExisting(candidate, configs) {
+  const meta = candidate.metadata || {};
+  return configs.some(existing => {
+    if (existing.id === candidate.id) return true;
+    const other = existing.metadata || {};
+    if (candidate.kind === 'idea') {
+      // Older IDs included the position in workspace.xml. Keep edited imports after reordering.
+      return existing.kind === 'idea' && !!meta.sourceFile && !!meta.configName &&
+        meta.sourceFile === other.sourceFile && meta.configName === other.configName &&
+        meta.activeProfiles === other.activeProfiles && meta.moduleName === other.moduleName &&
+        meta.mainClass === other.mainClass && meta.jvmOptions === other.jvmOptions && meta.programArgs === other.programArgs;
+    }
+    // A usable IDEA import covers automatic Spring discovery, never the reverse.
+    if (candidate.kind === 'spring') {
+      return (existing.kind === 'spring' || (existing.kind === 'idea' && existing.command && !existing.issues?.length)) &&
+        !!meta.mainClass && !!meta.moduleDir && meta.mainClass === other.mainClass && meta.moduleDir === other.moduleDir;
+    }
+    return candidate.kind === 'frontend' && existing.kind === 'frontend' && !!meta.script &&
+      meta.script === other.script && (meta.packageDir || candidate.cwd) === (other.packageDir || existing.cwd);
+  });
+}
+
 function createRunner(storageDir, options = {}) {
   const graceMs = Number.isFinite(options.graceMs) ? Math.max(10, options.graceMs) : 1500;
   const runs = new Map();
-  let queue = Promise.resolve();
-  let disposed = false;
+  const queues = new Map();
+  let disposed;
 
-  function exclusive(fn) {
-    const next = queue.then(fn, fn);
-    queue = next.then(() => undefined, () => undefined);
-    return next;
+  async function exclusive(root, fn) {
+    const real = await rootOf(root);
+    if (disposed) throw new Error('插件正在卸载，无法操作配置。');
+    const previous = queues.get(real) || Promise.resolve();
+    const next = previous.then(() => fn(real));
+    const tail = next.then(() => {}, () => {});
+    queues.set(real, tail);
+    try { return await next; }
+    finally { if (queues.get(real) === tail) queues.delete(real); }
   }
 
   async function rootOf(root) {
@@ -149,8 +176,13 @@ function createRunner(storageDir, options = {}) {
     const dir = path.dirname(file);
     await fs.mkdir(dir, {recursive: true, mode: 0o700});
     const tmp = path.join(dir, `.${key}-${process.pid}-${randomUUID()}.tmp`);
-    await fs.writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, {mode: 0o600});
-    await fs.rename(tmp, file);
+    try {
+      await fs.writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, {mode: 0o600});
+      await fs.rename(tmp, file);
+    } catch (error) {
+      await fs.unlink(tmp).catch(() => {});
+      throw error;
+    }
   }
 
   function summary(run) {
@@ -180,9 +212,12 @@ function createRunner(storageDir, options = {}) {
   }
 
   function append(run, chunk) {
+    run.cursor += chunk.length;
     run.text += chunk;
     if (run.text.length > MAX_LOG) {
-      run.text = TRUNCATED + run.text.slice(run.text.length - MAX_LOG + TRUNCATED.length);
+      let start = run.text.length - MAX_LOG + TRUNCATED.length;
+      if (/[\uDC00-\uDFFF]/.test(run.text[start])) start++;
+      run.text = TRUNCATED + run.text.slice(start);
       run.truncated = true;
     }
   }
@@ -211,15 +246,10 @@ function createRunner(storageDir, options = {}) {
     catch (error) { if (error.code !== 'ESRCH') run.error = error.message; }
   }
 
-  async function startInternal(rootReal, config) {
+  async function prepareStart(rootReal, config) {
     if (disposed) throw new Error('插件正在卸载，无法启动配置。');
     if (config.issues.length > 0) throw new Error('配置仍有未解决的识别问题，请先编辑确认。');
     if (!config.command.trim()) throw new Error('启动命令为空，请先补全配置。');
-    runFor(rootReal, config.id);
-    const current = runs.get(`${rootReal}\0${config.id}`);
-    if (current && (current.status === 'running' || current.status === 'stopping')) {
-      throw new Error('该配置已在运行，不能重复启动。');
-    }
     const cwd = await normalizeCwd(rootReal, config.cwd);
     const cwdAbs = path.join(rootReal, cwd);
     let command = config.command;
@@ -227,15 +257,24 @@ function createRunner(storageDir, options = {}) {
       const resolved = path.resolve(cwdAbs, command);
       if (!inside(rootReal, resolved)) throw new Error('启动命令不能指向项目外部。');
       command = resolved;
-    } else if (path.isAbsolute(command)) {
-      // Absolute executables (for example a chosen JDK) are allowed.
     }
+    return {cwdAbs, command};
+  }
+
+  async function startInternal(rootReal, config) {
+    const current = runFor(rootReal, config.id);
+    if (current && (current.status === 'running' || current.status === 'stopping')) {
+      throw new Error('该配置已在运行，不能重复启动。');
+    }
+    const {cwdAbs, command} = await prepareStart(rootReal, config);
     if (disposed) throw new Error('插件正在卸载，无法启动配置。');
     const args = Array.isArray(config.args) ? config.args : [];
     const env = {...process.env, ...(config.env || {})};
     const run = {id: config.id, root: rootReal, status: 'running', text: '', child: null, pid: null,
+      runId: randomUUID(), cursor: 0,
       exitCode: null, signal: null, startedAt: Date.now(), endedAt: null, error: null,
-      stopRequested: false, truncated: false, killTimer: null};
+      stopRequested: false, truncated: false, killTimer: null,
+      launchEnv: config.env, launchArgs: args};
     const key = `${rootReal}\0${config.id}`;
     runs.set(key, run);
     let resolveDone;
@@ -298,24 +337,20 @@ function createRunner(storageDir, options = {}) {
     return summary(run);
   }
 
-  async function saveInternal(rootReal, input, mergeOnly = false) {
+  async function saveInternal(rootReal, input, patchExisting) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('配置格式无效。');
     const data = await load(rootReal);
+    if (patchExisting) {
+      const previous = data.configs.find(item => item.id === input.id);
+      if (!previous) throw new Error('找不到该启动配置。');
+      input = {...previous, ...input};
+    }
     const cwd = await normalizeCwd(rootReal, input.cwd);
     const config = normalizeConfig(rootReal, input, cwd);
-    if (mergeOnly && data.configs.some(existing => existing.id === config.id)) {
-      return {saved: false, config: clone(data.configs.find(existing => existing.id === config.id))};
-    }
-    if (mergeOnly) {
-      const key = candidateKey(config);
-      if (key && data.configs.some(existing => candidateKey(existing) === key)) {
-        return {saved: false, config: null};
-      }
-    }
     const index = data.configs.findIndex(existing => existing.id === config.id);
     if (index >= 0) {
       const previous = data.configs[index];
-      if (!mergeOnly && config.name !== previous.name) {
+      if (config.name !== previous.name) {
         const meta = config.metadata && typeof config.metadata === 'object' && !Array.isArray(config.metadata)
           ? config.metadata : {};
         config.metadata = {...meta, nameEdited: true};
@@ -324,17 +359,6 @@ function createRunner(storageDir, options = {}) {
     } else data.configs.push(config);
     await write(rootReal, data);
     return {saved: true, config: clone(config)};
-  }
-
-  function candidateKey(config) {
-    if (['spring', 'idea'].includes(config.kind) && config.metadata &&
-        typeof config.metadata.mainClass === 'string' && typeof config.metadata.moduleDir === 'string') {
-      return `java\0${config.metadata.moduleDir}\0${config.metadata.mainClass}`;
-    }
-    if (config.kind === 'frontend' && config.metadata && config.metadata.packageDir && config.metadata.script) {
-      return `frontend\0${config.metadata.packageDir}\0${config.metadata.script}`;
-    }
-    return null;
   }
 
   async function listRaw(root) {
@@ -355,32 +379,38 @@ function createRunner(storageDir, options = {}) {
     return {configs, runs: runList};
   }
 
-  async function save(root, config) {
-    return exclusive(async () => {
-      const rootReal = await rootOf(root);
-      return saveInternal(rootReal, config);
-    });
+  async function save(root, config, patchExisting = false) {
+    return exclusive(root, rootReal => saveInternal(rootReal, config, patchExisting));
   }
 
   async function saveNew(root, configs) {
-    return exclusive(async () => {
+    return exclusive(root, async rootReal => {
       if (!Array.isArray(configs)) throw new Error('configs 必须是数组。');
-      const rootReal = await rootOf(root);
       const added = [], skipped = [], errors = [];
-      for (const config of configs) {
+      const data = await load(rootReal);
+      for (const input of configs) {
+        let config;
         try {
-          const result = await saveInternal(rootReal, config, true);
-          if (result.saved) added.push(result.config.id);
-          else skipped.push(config && config.id);
-        } catch (error) { errors.push({id: config && config.id, message: error.message}); }
+          const cwd = await normalizeCwd(rootReal, input?.cwd);
+          config = normalizeConfig(rootReal, input, cwd);
+        } catch (error) {
+          errors.push({id: input?.id, message: error.message});
+          continue;
+        }
+        if (matchExisting(config, data.configs)) {
+          skipped.push(config.id);
+          continue;
+        }
+        data.configs.push(config);
+        added.push(config.id);
       }
+      if (added.length) await write(rootReal, data);
       return {added, skipped, errors};
     });
   }
 
   async function remove(root, id) {
-    return exclusive(async () => {
-      const rootReal = await rootOf(root);
+    return exclusive(root, async rootReal => {
       const run = runFor(rootReal, id);
       if (run && ['running', 'stopping'].includes(run.status)) throw new Error('配置正在运行，请先停止再删除。');
       const data = await load(rootReal);
@@ -394,8 +424,7 @@ function createRunner(storageDir, options = {}) {
   }
 
   async function start(root, id) {
-    return exclusive(async () => {
-      const rootReal = await rootOf(root);
+    return exclusive(root, async rootReal => {
       const data = await load(rootReal);
       const config = data.configs.find(existing => existing.id === id);
       if (!config) throw new Error('找不到该启动配置。');
@@ -404,53 +433,58 @@ function createRunner(storageDir, options = {}) {
   }
 
   async function stop(root, id) {
-    return exclusive(async () => {
-      const rootReal = await rootOf(root);
-      return stopInternal(rootReal, id);
-    });
+    return exclusive(root, rootReal => stopInternal(rootReal, id));
   }
 
   async function restart(root, id) {
-    return exclusive(async () => {
-      const rootReal = await rootOf(root);
-      await stopInternal(rootReal, id);
+    return exclusive(root, async rootReal => {
       const data = await load(rootReal);
       const config = data.configs.find(existing => existing.id === id);
       if (!config) throw new Error('找不到该启动配置。');
+      if (runFor(rootReal, id)?.status === 'running') {
+        const {command} = await prepareStart(rootReal, config);
+        if (path.isAbsolute(command)) {
+          const executable = await fs.stat(command).catch(() => null);
+          if (!executable?.isFile()) throw new Error('启动文件不可用，未停止原进程。');
+          await fs.access(command, fs.constants.X_OK);
+        }
+      }
+      const stopped = await stopInternal(rootReal, id);
+      if (stopped.status === 'stopping') throw new Error('原进程停止超时，未启动新进程。');
+      // Recheck the working directory after waiting for shutdown.
       return startInternal(rootReal, config);
     });
   }
 
-  async function log(root, id) {
+  async function log(root, id, filterText, {runId, cursor} = {}) {
     const rootReal = await rootOf(root);
     const data = await load(rootReal);
     if (!data.configs.some(existing => existing.id === id)) throw new Error('找不到该启动配置。');
     const run = runFor(rootReal, id);
     if (!run) return {id, text: '', status: 'idle', pid: null, exitCode: null, signal: null,
-      startedAt: null, endedAt: null, error: null, truncated: false};
-    return {...summary(run), text: run.text};
+      startedAt: null, endedAt: null, error: null, truncated: false, runId: null, cursor: 0, reset: true};
+    // Absolute UTF-16 offsets exclude the synthetic truncation marker.
+    const offset = Number.isSafeInteger(cursor) ? run.text.length - (run.cursor - cursor) : -1;
+    const reset = !!filterText || runId !== run.runId || offset < (run.truncated ? TRUNCATED.length : 0)
+      || offset > run.text.length || /[\uDC00-\uDFFF]/.test(run.text[offset]);
+    const text = filterText ? filterText(run.text, run.launchEnv, run.launchArgs) : run.text.slice(reset ? 0 : offset);
+    return {...summary(run), runId: run.runId, cursor: run.cursor, reset, text};
   }
 
-  async function dispose() {
-    if (disposed) return;
-    disposed = true;
-    await exclusive(async () => {
+  function dispose() {
+    return disposed ??= Promise.all(queues.values()).then(async () => {
       const active = [];
       for (const run of runs.values()) {
-        if (['running', 'stopping'].includes(run.status)) {
-          run.stopRequested = true;
-          run.status = 'stopping';
-          signalLeader(run, 'SIGTERM');
-          const timer = setTimeout(() => signalTree(run, 'SIGKILL'), graceMs);
-          if (timer.unref) timer.unref();
-          active.push(run.done);
+        if (run.status === 'stopping') signalTree(run, 'SIGKILL');
+        if (run.status === 'running' || run.status === 'stopping') {
+          active.push(stopInternal(run.root, run.id));
         }
       }
-      await Promise.race([Promise.all(active), delay(graceMs + 1000)]);
+      await Promise.all(active);
     });
   }
 
   return {list, save, saveNew, remove, start, stop, restart, log, dispose};
 }
 
-module.exports = {createRunner, normalizeConfig, normalizeCwd};
+module.exports = {createRunner, normalizeConfig, normalizeCwd, matchExisting};

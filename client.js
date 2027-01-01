@@ -531,6 +531,46 @@ window.__ModuleLoader__.load({
             h(EnvBlock, {env: candidate.env, show: showEnv, onToggle: () => setShowEnv(v => !v)}))));
     }
 
+    function mergeLog(previous, result) {
+      let text = result.reset === false && previous && previous.runId === result.runId
+        ? previous.text + result.text : result.text;
+      const limit = 128 * 1024;
+      if (text.length > limit) {
+        const marker = '…[较早日志已截断]…\n';
+        let start = text.length - limit + marker.length;
+        if (/[\uDC00-\uDFFF]/.test(text[start])) start++;
+        text = marker + text.slice(start);
+      }
+      return {...result, text};
+    }
+
+    function pollVisible(task, delay) {
+      let timer, pending = false, queued = false, stopped = false;
+      const current = () => !stopped && !document.hidden && !queued;
+      async function wake() {
+        clearTimeout(timer);
+        if (stopped || document.hidden) return;
+        if (pending) { queued = true; return; }
+        pending = true;
+        try {
+          do {
+            queued = false;
+            await task(current);
+          } while (queued && !stopped && !document.hidden);
+        } finally {
+          pending = false;
+          if (!stopped && !document.hidden) timer = setTimeout(wake, delay);
+        }
+      }
+      document.addEventListener('visibilitychange', wake);
+      wake();
+      return {wake, stop() {
+        stopped = true;
+        clearTimeout(timer);
+        document.removeEventListener('visibilitychange', wake);
+      }};
+    }
+
     function ProjectRunPanel({sessionId, onClose, initialSelectedId, onSelect, onRun}) {
       const [configs, setConfigs] = useState([]);
       const [runs, setRuns] = useState({});
@@ -543,7 +583,9 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
       const [notice, setNotice] = useState('');
-      const [log, setLog] = useState({text: '', status: 'idle'});
+      const [output, setOutput] = useState(null);
+      const log = output && output.id === selectedId && output.sessionId === sessionId ? output : {text: ''};
+      const polling = useRef(null);
       const [showEnv, setShowEnv] = useState(false);
       const [editing, setEditing] = useState(null);
       const [confirmDelete, setConfirmDelete] = useState(null);
@@ -553,7 +595,10 @@ window.__ModuleLoader__.load({
       const logRef = useRef(null);
       const dialogRef = useRef(null);
 
-      useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
+      useEffect(() => {
+        selectedIdRef.current = selectedId;
+        polling.current?.wake();
+      }, [selectedId]);
       useEffect(() => { onSelectRef.current = onSelect; }, [onSelect]);
       useEffect(() => { onRunRef.current = onRun; }, [onRun]);
       useEffect(() => { if (selectedId) onSelectRef.current?.(selectedId); }, [selectedId]);
@@ -579,48 +624,42 @@ window.__ModuleLoader__.load({
         applyData(data);
       }, [sessionId, applyData]);
 
-      const fetchLog = useCallback(async (id) => {
-        if (!sessionId || !id) { setLog({text: '', status: 'idle'}); return; }
-        try {
-          const result = await rpc(sessionId, 'log', {id});
-          setLog(result);
-        } catch { /* The configuration may have been removed by another panel. */ }
-      }, [sessionId]);
-
       useEffect(() => {
         if (!sessionId) {
           setError('当前没有选中的会话，无法确定项目目录。');
           setLoading(false);
           return;
         }
-        let alive = true;
-        const tick = async (silent) => {
+        const logs = new Map();
+        let initial = true;
+        setLoading(true);
+        polling.current = pollVisible(async current => {
           try {
             const data = await rpc(sessionId, 'list');
-            if (!alive) return;
+            if (!current()) return;
             applyData(data);
+            const ids = new Set(data.configs.map(config => config.id));
+            for (const key of logs.keys()) if (!ids.has(key)) logs.delete(key);
+            if (initial) setError('');
             const id = selectedIdRef.current;
-            if (id) {
+            if (ids.has(id)) {
+              const previous = logs.get(id);
               try {
-                const result = await rpc(sessionId, 'log', {id});
-                if (alive) setLog(result);
-              } catch {}
+                const result = await rpc(sessionId, 'log', {id, runId: previous?.runId, cursor: previous?.cursor});
+                if (!current() || id !== selectedIdRef.current) return;
+                const next = mergeLog(previous, result);
+                logs.set(id, next);
+                setOutput({id, sessionId, text: next.text});
+              } catch { /* Configuration may have been removed. Retry on next tick. */ }
             }
-            if (!silent) setError('');
           } catch (e) {
-            if (alive && !silent) setError(e.message);
+            if (current() && initial) setError(e.message);
+          } finally {
+            if (current() && initial) { initial = false; setLoading(false); }
           }
-        };
-        setLoading(true);
-        tick(false).finally(() => { if (alive) setLoading(false); });
-        const timer = setInterval(() => { if (alive) tick(true); }, 1500);
-        return () => { alive = false; clearInterval(timer); };
+        }, 1500);
+        return () => { polling.current.stop(); polling.current = null; };
       }, [sessionId, applyData]);
-
-      useEffect(() => {
-        if (!selectedId) { setLog({text: '', status: 'idle'}); return; }
-        fetchLog(selectedId);
-      }, [selectedId, fetchLog]);
 
       useEffect(() => {
         if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
@@ -642,15 +681,12 @@ window.__ModuleLoader__.load({
         setNotice('');
         try {
           await rpc(sessionId, op, {id});
-          await refresh();
-          await fetchLog(id);
+          if (op === 'start' || op === 'restart') setOutput(null);
           if (op === 'start' || op === 'restart') onRunRef.current?.(id);
           if (successMessage) setNotice(successMessage);
         } catch (e) {
           setError(e.message);
-          try { await refresh(); } catch {}
-          await fetchLog(id);
-        } finally { setBusy(''); }
+        } finally { polling.current?.wake(); setBusy(''); }
       };
 
       const scan = async () => {
@@ -1006,10 +1042,11 @@ window.__ModuleLoader__.load({
         setToast(null);
         const stored = readStore(`dsh-project-run:recent:${sessionId}`, []);
         setRecentIds(Array.isArray(stored) ? stored.filter(item => typeof item === 'string') : []);
-        refresh();
-        const timer = setInterval(refresh, 3000);
-        return () => clearInterval(timer);
       }, [sessionId, refresh]);
+
+      useEffect(() => {
+        if (sessionId && !panelOpen) return pollVisible(refresh, 3000).stop;
+      }, [sessionId, panelOpen, refresh]);
 
       useEffect(() => {
         if (sessionId && selectedId) writeStore(`dsh-project-run:selected:${sessionId}`, selectedId);
@@ -1149,7 +1186,7 @@ window.__ModuleLoader__.load({
 
       const panelNode = panelOpen ? h(ProjectRunPanel, {
         sessionId, initialSelectedId: panelSelected,
-        onClose: () => { setPanelOpen(false); refresh(); },
+        onClose: () => setPanelOpen(false),
         onSelect: handlePanelSelect,
         onRun: rememberRecent,
       }) : null;

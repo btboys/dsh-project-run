@@ -46,13 +46,17 @@ async function collectFiles(root, warnings = []) {
 
 function chooseManager(dir, manifests, evidence) {
   for (let at = dir;; at = path.posix.dirname(at)) {
-    const pkg = manifests.get(at), found = evidence.get(at) || [],
-      choices = new Set(found.map(file => file === 'pnpm-workspace.yaml' ? 'pnpm' : locks.get(file)));
+    const pkg = manifests.get(at), found = evidence.get(at) || [];
+    const managers = found.map(file => file === 'pnpm-workspace.yaml' ? 'pnpm' : locks.get(file));
     if (pkg && Object.hasOwn(pkg, 'packageManager')) {
       const declared = typeof pkg.packageManager === 'string' && /^(npm|pnpm|yarn)(?:@[^\s]+)?$/.exec(pkg.packageManager);
       if (!declared) return {command: '', issue: `${at}/package.json 的 packageManager 不受支持，请选择包管理器。`};
-      choices.add(declared[1]);
+      const command = declared[1];
+      const conflicts = found.filter((_, index) => managers[index] !== command);
+      if (!conflicts.length) return {command};
+      return {command, warning: `${at} 的 ${conflicts.join('、')} 与 packageManager 声明冲突，已采用 ${command}。`};
     }
+    const choices = new Set(managers);
     if (choices.size > 1) return {command: '', issue: `${at} 的包管理器线索冲突（${[...choices].join('、')}），请手动选择。`};
     if (choices.size === 1) {
       const [command] = choices;
@@ -84,7 +88,8 @@ async function discoverFrontend(root, files, warnings = []) {
   const priority = new Map(['dev', 'start', 'serve'].map((s, i) => [s, i]));
   for (const [dir, pkg] of manifests) {
     if (!pkg.scripts || typeof pkg.scripts !== 'object' || Array.isArray(pkg.scripts)) continue;
-    const {command, issue} = chooseManager(dir, manifests, evidence);
+    const {command, issue, warning} = chooseManager(dir, manifests, evidence);
+    if (warning && !warnings.includes(warning)) warnings.push(warning);
     for (const [name, body] of Object.entries(pkg.scripts)) {
       if (!name.trim() || typeof body !== 'string' || !body.trim()) continue;
       const issues = issue ? [issue] : [];

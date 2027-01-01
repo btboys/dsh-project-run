@@ -77,7 +77,7 @@ export function apply(ctx) {
     });
     return () => {
       dispose();
-      void app.dispose();
+      return app.dispose();
     };
   }, 'dsh-project-run: routes');
 }
