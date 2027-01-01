@@ -27,6 +27,23 @@ async function panel({refresh: refreshImpl} = {}) {
     list: async () => (await createRunner(storage).list(root)).configs};
 }
 
+test('editor saves and clears preparation without enabling it in copies', async () => {
+  const ui = await panel();
+  ui.openEdit(await ui.save({name: 'demo', command: 'node'}));
+  Object.assign(ui.draft(), {envFile: '.env', beforeCommand: 'npm', beforeArgs: 'run\nbuild app'});
+  await ui.saveEditor();
+  const [saved] = await ui.list();
+  assert.deepEqual(saved.beforeRun, {command: 'npm', args: ['run', 'build app']});
+  assert.equal(saved.envFile, '.env');
+  ui.openEdit(saved, true);
+  assert.ok(!ui.draft().beforeCommand && !ui.draft().envFile);
+  ui.openEdit(saved);
+  Object.assign(ui.draft(), {beforeCommand: '', beforeArgs: '', envFile: ''});
+  await ui.saveEditor();
+  const [cleared] = await ui.list();
+  assert.ok(!cleared.envFile && !cleared.beforeRun);
+});
+
 test('copy stays local until saved, drops secrets and scan identity, survives reload independently', async () => {
   const ui = await panel();
   const original = await ui.save({name: 'api', kind: 'spring', command: 'mvn', cwd: '.',

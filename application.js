@@ -8,6 +8,7 @@ const {discoverSpring, springName} = require('./spring');
 const {discoverIdea} = require('./idea');
 const {createCompounds} = require('./compound');
 const {normalizeCompound} = require('./compound-config');
+const {redactLog} = require('./tools');
 
 function defaultNames(rootReal, config, duplicateSpring) {
   const meta = config.metadata || {};
@@ -129,6 +130,12 @@ function createApplication(storageDir) {
       case 'stop': return runner.stop(root, needId());
       case 'restart': return runner.restart(root, needId());
       case 'log': return runner.log(root, needId(), filterLog, request);
+      case 'clearHistory': return runner.clearHistory(root, needId());
+      case 'exportLog': {
+        if (typeof request.historyId !== 'string' || !request.historyId) throw new Error('请选择要导出的运行记录。');
+        const {text} = await runner.log(root, needId(), redactLog, request);
+        return {text};
+      }
       default: throw new Error(`不支持的运行配置操作：${op}`);
     }
   }

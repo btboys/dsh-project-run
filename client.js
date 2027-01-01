@@ -66,7 +66,10 @@ window.__ModuleLoader__.load({
 .dpr-content-body{flex:0 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px;scrollbar-width:none}
 .dpr-content-body::-webkit-scrollbar{display:none}
 .dpr-content-body:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px;border-radius:4px}
-.dpr-log-dock{flex:1 1 0;min-height:160px}
+.dpr-log-dock{flex:1 1 0;min-height:min(218px,55%);overflow:auto}
+.dpr-log-tools{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.dpr-log-tools .dpr-input{width:auto;min-width:0;padding:4px 6px;font-size:12px}
+.dpr-log-tools input.dpr-input{flex:1 1 110px}
 .dpr-detail-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .dpr-detail-name{margin:0;font-size:16px;font-weight:650;overflow-wrap:anywhere}
 .dpr-detail-sub{display:flex;align-items:center;gap:8px;margin-top:4px;font-size:12px;color:var(--dsw-alias-label-secondary);flex-wrap:wrap}
@@ -304,7 +307,8 @@ window.__ModuleLoader__.load({
       });
       const executable = /\s|=|@/.test(command) ? '' : command;
       const issues = !executable || config.issues?.length || kept.length !== args.length || Object.keys(config.env || {}).length || config.readiness
-        ? ['副本未复制环境变量、自定义参数、就绪检测和原识别信息。请补全并核对启动配置。'] : [];
+        || config.envFile || config.beforeRun
+        ? ['副本未复制环境变量、环境文件、启动前任务、自定义参数、就绪检测和原识别信息。请补全并核对启动配置。'] : [];
       return {id: newConfigId(), name: `${name}（副本）`, group, cwd, kind, command: executable, args: kept, env: {}, issues};
     }
 
@@ -980,6 +984,8 @@ window.__ModuleLoader__.load({
             h(EnvBlock, {env: candidate.env, show: showEnv, onToggle: () => setShowEnv(v => !v)}))));
     }
 
+    const logLevels = {ERROR: LEVEL_ERROR, WARN: LEVEL_WARN, INFO: LEVEL_INFO, DEBUG: LEVEL_DEBUG};
+
     function mergeLog(previous, result) {
       let text = result.reset === false && previous && previous.runId === result.runId
         ? previous.text + result.text : result.text;
@@ -1086,6 +1092,87 @@ window.__ModuleLoader__.load({
         }));
     }
 
+    function filterLogLines(text, query, level) {
+      const keyword = query.trim().toLowerCase();
+      if (!keyword && !level) return text;
+      return text.split('\n').filter(line => {
+        const visible = stripAnsi(line);
+        if (!visible.toLowerCase().includes(keyword)) return false;
+        if (!level) return true;
+        const tag = visible.match(/\b(?:fatal|error|severe|warn(?:ing)?|info|debug|trace)\b/i);
+        return tag && logLevels[level].has(tag[0].toUpperCase());
+      }).join('\n');
+    }
+
+    function LogDock({sessionId, id, log, currentRun, clear, busy}) {
+      const [query, setQuery] = useState('');
+      const [level, setLevel] = useState('');
+      const [historyId, setHistoryId] = useState('');
+      const [snapshot, setSnapshot] = useState(null);
+      const [error, setError] = useState('');
+      const [confirm, setConfirm] = useState(false);
+      const logRef = useRef(null);
+      const history = log.history || [];
+      const selected = historyId && history.find(item => item.runId === historyId);
+      useEffect(() => {
+        setError('');
+        if (!historyId) return;
+        if (!selected) { setHistoryId(''); setSnapshot(null); return; }
+        let cancelled = false;
+        rpc(sessionId, 'log', {id, historyId}).then(result => {
+          if (!cancelled) setSnapshot(result);
+        }, e => { if (!cancelled) setError(e.message); });
+        return () => { cancelled = true; };
+      }, [sessionId, id, historyId, selected?.runId]);
+      const source = historyId ? (selected && snapshot?.runId === historyId ? snapshot : null) : log;
+      const status = historyId ? selected : currentRun;
+      const text = useMemo(() => filterLogLines(source?.text || '', query, level), [source?.text, query, level]);
+      const nodes = useMemo(() => highlightLog(text).map((token, index) => token.cls
+        ? h('span', {key: index, className: token.cls, style: token.color ? {color: token.color} : undefined}, token.text)
+        : token.color ? h('span', {key: index, style: {color: token.color}}, token.text) : token.text), [text]);
+      useEffect(() => {
+        if (logRef.current) logRef.current.scrollTop = historyId ? 0 : logRef.current.scrollHeight;
+      }, [text, historyId]);
+
+      async function download() {
+        setError('');
+        try {
+          const result = await rpc(sessionId, 'exportLog', {id, historyId: source.runId});
+          const content = stripAnsi(filterLogLines(result.text, query, level));
+          if (!content) throw new Error('脱敏后没有匹配的日志。');
+          const link = document.createElement('a');
+          link.download = `run-${source.runId}.log`;
+          link.href = URL.createObjectURL(new Blob([content], {type: 'text/plain;charset=utf-8'}));
+          try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+        } catch (e) { setError(e.message); }
+      }
+      return h('div', {className: 'dpr-field dpr-log-dock'},
+        h('div', {className: 'dpr-log-head'},
+          h('span', null, historyId ? '历史输出' : '运行输出'),
+          status && h('span', {className: 'dpr-log-status'},
+            h(Status, {status: serviceStatus(status)}),
+            status.pid ? `PID ${status.pid}` : '',
+            status.exitCode != null ? `退出码 ${status.exitCode}` : '', fmtTime(status.endedAt))),
+        h('div', {className: 'dpr-log-tools'},
+          h('select', {className: 'dpr-input', 'aria-label': '选择运行记录', value: historyId,
+            onChange: e => { setHistoryId(e.target.value); setConfirm(false); }},
+            h('option', {value: ''}, '最近一次'),
+            history.slice(1).map((item, i) => h('option', {value: item.runId, key: item.runId}, `${i + 1} 次前 · ${fmtTime(item.startedAt)}`))),
+          h('input', {type: 'search', className: 'dpr-input', 'aria-label': '搜索日志', placeholder: '搜索日志', value: query, onChange: e => setQuery(e.target.value)}),
+          h('select', {className: 'dpr-input', 'aria-label': '日志级别', value: level, onChange: e => setLevel(e.target.value)},
+            h('option', {value: ''}, '全部级别'), Object.keys(logLevels).map(key => h('option', {key, value: key}, key))),
+          h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: !text || !source?.runId,
+            title: '按筛选导出，已隐藏已知敏感值，分享前请复查', onClick: download}, '导出'),
+          h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: busy || history.length < 2, onClick: () => setConfirm(true)}, '清理历史')),
+        confirm && h('div', {className: 'dpr-confirm', role: 'alertdialog'}, '只保留最近一次运行的日志？',
+          h('button', {type: 'button', className: 'dpr-btn', onClick: () => setConfirm(false)}, '取消'),
+          h('button', {type: 'button', className: 'dpr-btn', disabled: busy, onClick: () => { setConfirm(false); clear(); }}, '确认清理')),
+        error && h('div', {role: 'alert'}, error),
+        h('pre', {className: 'dpr-log' + (text ? '' : ' dpr-log-empty'), ref: logRef, tabIndex: 0, role: 'log', 'aria-label': '运行输出'},
+          text ? nodes : source?.text ? '没有匹配的日志。' : historyId ? (source || error ? '暂无输出。' : '正在读取历史日志…')
+            : currentRun.status === 'running' ? '正在启动，等待输出…' : '点击「运行」后在这里查看实时输出。'));
+    }
+
     function ProjectRunPanel({sessionId, onClose, initialSelectedId, onSelect, onRun}) {
       const [configs, setConfigs] = useState([]);
       const [runs, setRuns] = useState({});
@@ -1112,7 +1199,6 @@ window.__ModuleLoader__.load({
       const selectedIdRef = useRef(initialSelectedId || null);
       const onSelectRef = useRef(onSelect);
       const onRunRef = useRef(onRun);
-      const logRef = useRef(null);
       const dialogRef = useRef(null);
 
       useEffect(() => {
@@ -1171,7 +1257,7 @@ window.__ModuleLoader__.load({
                 if (!current() || id !== selectedIdRef.current) return;
                 const next = mergeLog(previous, result);
                 logs.set(id, next);
-                setOutput({id, sessionId, text: next.text});
+                setOutput({...next, id, sessionId});
               } catch { /* Configuration may have been removed. Retry on next tick. */ }
             }
           } catch (e) {
@@ -1183,18 +1269,9 @@ window.__ModuleLoader__.load({
         return () => { polling.current.stop(); polling.current = null; };
       }, [sessionId, applyData]);
 
-      useEffect(() => {
-        if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-      }, [log.text, selectedId]);
-
       const selected = configs.find(config => config.id === selectedId) || null;
       const run = selected ? (runs[selected.id] || {status: 'idle'}) : {status: 'idle'};
       const active = run.status === 'running' || run.status === 'stopping';
-      const logNodes = useMemo(() => log.text
-        ? highlightLog(log.text).map((token, index) => token.cls
-          ? h('span', {key: index, className: token.cls, style: token.color ? {color: token.color} : undefined}, token.text)
-          : token.color ? h('span', {key: index, style: {color: token.color}}, token.text) : token.text)
-        : null, [log.text]);
 
       const act = async (op, id, successMessage) => {
         if (!sessionId || !id || busy) return;
@@ -1272,6 +1349,8 @@ window.__ModuleLoader__.load({
           ...config,
           args, env,
           argsText: args.join('\n'),
+          beforeCommand: config.beforeRun?.command || '',
+          beforeArgs: (config.beforeRun?.args || []).join('\n'),
           envText: envToText(env),
           isNew: copy, original: config, clearIssues: false,
         });
@@ -1284,13 +1363,17 @@ window.__ModuleLoader__.load({
         setError('');
         setNotice('');
         try {
-          const originalArgs = editing.original?.args || [];
-          const args = editing.argsText === originalArgs.join('\n') ? originalArgs :
-            editing.argsText.split('\n').map(line => line.replace(/\r$/, '')).filter(line => line.trim().length > 0);
+          const lines = (text, original = []) => text === original.join('\n') ? original :
+            text.split('\n').map(line => line.replace(/\r$/, '')).filter(line => line.trim().length > 0);
+          const args = lines(editing.argsText, editing.original?.args);
+          const before = editing.beforeCommand?.trim();
+          if (!before && editing.beforeArgs?.trim()) throw new Error('请填写启动前命令或清空启动前参数。');
           const env = parseEnvText(editing.envText);
           const config = {...(editing.original || {}),
             group: editing.group || '',
             readiness: editing.readiness || null,
+            envFile: editing.envFile?.trim() || null,
+            beforeRun: before ? {command: before, args: lines(editing.beforeArgs || '', editing.original?.beforeRun?.args)} : null,
             id: editing.id, kind: editing.kind || editing.original?.kind || 'command',
             name: String(editing.name || '').trim(), cwd: String(editing.cwd || '.').trim() || '.',
             command: String(editing.command || ''), args, env};
@@ -1361,6 +1444,14 @@ window.__ModuleLoader__.load({
             h('label', {key: field.label, className: 'dpr-field'}, h('span', {className: 'dpr-label'}, field.label),
               h('input', {className: 'dpr-input', value: field.value, disabled: !!field.disabled, onChange: update(field.key, field.change)})))),
           spring?.warning && h('span', {className: 'dpr-hint'}, spring.warning),
+          h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '环境文件（可选）'),
+            h('input', {className: 'dpr-input', value: e.envFile || '', onChange: update('envFile'), placeholder: '相对项目根目录，例如 .env.local'})),
+          h('div', {className: 'dpr-form-grid'},
+            h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动前命令（可选）'),
+              h('input', {className: 'dpr-input', value: e.beforeCommand || '', onChange: update('beforeCommand'), placeholder: '例如 npm'}),
+              h('span', {className: 'dpr-hint'}, '与主程序共用工作目录和环境，失败时不启动主程序。')),
+            h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动前参数'),
+              h('textarea', {className: 'dpr-textarea', value: e.beforeArgs || '', onChange: update('beforeArgs'), placeholder: '每行一个参数，例如：\nrun\nbuild'}))),
           h(ReadinessFields, {value: e.readiness, onChange: readiness => setEditing(previous => ({...previous, readiness}))}),
           h('div', {className: 'dpr-form-grid'},
             h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '参数'),
@@ -1442,16 +1533,8 @@ window.__ModuleLoader__.load({
             h('div', {key: `k-${index}`, className: 'dpr-kv-key'}, key),
             h('div', {key: `v-${index}`, className: 'dpr-kv-val'}, value)])) : null,
           h(EnvBlock, {env: config.env, show: showEnv, onToggle: () => setShowEnv(v => !v)})),
-          h('div', {className: 'dpr-field dpr-log-dock'},
-            h('div', {className: 'dpr-log-head'},
-              h('span', null, '运行输出'),
-              h('span', {className: 'dpr-log-status'},
-                h(Status, {status: serviceStatus(currentRun)}),
-                currentRun.pid ? `PID ${currentRun.pid}` : '',
-                currentRun.exitCode != null ? `退出码 ${currentRun.exitCode}` : '',
-                currentRun.endedAt ? fmtTime(currentRun.endedAt) : '')),
-            h('pre', {className: 'dpr-log' + (log.text ? '' : ' dpr-log-empty'), ref: logRef, tabIndex: 0, role: 'log', 'aria-label': '运行输出'},
-              log.text ? logNodes : (currentRun.status === 'running' ? '正在启动，等待输出…' : '点击「运行」后在这里查看实时输出。'))));
+          h(LogDock, {key: `${sessionId}:${config.id}`, sessionId, id: config.id, log, currentRun, busy: !!busy,
+            clear: () => act('clearHistory', config.id, '已清理历史日志。')}));
       };
 
       const saveCompound = async compound => {

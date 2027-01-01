@@ -93,6 +93,10 @@ function createProjectRunTool(ctx, app) {
             args: { type: 'array', items: { type: 'string' } },
             cwd: { type: 'string' },
             env: { type: 'object', additionalProperties: true },
+            envFile: {type: ['string', 'null'], description: '项目根目录下的相对路径，启动时读取 KEY=VALUE；显式 env 优先，null 关闭。'},
+            beforeRun: {type: ['object', 'null'], additionalProperties: false, required: ['command'],
+              description: '启动前执行的命令，失败阻止启动，null 关闭。',
+              properties: {command: {type: 'string'}, args: {type: 'array', items: {type: 'string'}}}},
             kind: { type: 'string' },
             issues: { type: 'array', items: { type: 'string' } },
             readiness: {
@@ -169,4 +173,4 @@ function createProjectRunTool(ctx, app) {
   };
 }
 
-module.exports = {createProjectRunTool, ACTIONS};
+module.exports = {createProjectRunTool, ACTIONS, redactLog};
