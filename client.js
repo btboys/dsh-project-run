@@ -231,9 +231,72 @@ window.__ModuleLoader__.load({
       return /[\s"'\\]/.test(value) ? JSON.stringify(value) : value;
     }
 
+    function grouped(configs, render) {
+      const groups = new Map();
+      for (const config of configs) {
+        const name = config.group || '未分组';
+        if (!groups.has(name)) groups.set(name, []);
+        groups.get(name).push(config);
+      }
+      return Array.from(groups, ([name, items]) => h(React.Fragment, {key: name},
+        h('div', {className: 'dpr-label', style: {padding: '6px 8px', overflowWrap: 'anywhere'}}, name), items.map(render)));
+    }
+
+    function safeArg(arg) {
+      return /^(?:spring-boot:run|(?:[\w.:-]+:)?bootRun|--console=plain|-f|-p|run|dev|start|serve)$/.test(arg);
+    }
+
+    function copyDraft(config) {
+      const {name, group, cwd, kind, command, args = []} = config;
+      const kept = args.filter((arg, i) => {
+        const pathIndex = arg === '-f' || arg === '-p' ? i + 1 : i;
+        if (['-f', '-p'].includes(args[pathIndex - 1])) {
+          return ['spring', 'idea'].includes(kind) && !!args[pathIndex] && /^[\w./ -]+$/.test(args[pathIndex]);
+        }
+        if (['spring', 'idea'].includes(kind) && /^-Dspring-boot\.run\.main-class=[\w.$]+$/.test(arg)) return true;
+        return safeArg(arg);
+      });
+      const executable = /\s|=|@/.test(command) ? '' : command;
+      const issues = !executable || config.issues?.length || kept.length !== args.length || Object.keys(config.env || {}).length
+        ? ['副本未复制环境变量、自定义参数和原识别信息。请补全并核对启动命令、模块路径及参数。'] : [];
+      return {name: `${name}（副本）`, group, cwd, kind, command: executable, args: kept, env: {}, issues};
+    }
+
     function commandLine(config) {
       if (!config || !config.command) return '(尚未生成启动命令)';
-      return [config.command, ...(config.args || [])].map(quoteArg).join(' ');
+      const args = (config.args || []).map(arg => safeArg(arg) ? arg :
+        (/^(?:--args|-Dspring-boot\.run\.(?:main-class|arguments|jvmArguments))=/.exec(arg)?.[0] || '') + '•••');
+      return [/\s|=|@/.test(config.command) ? '•••' : config.command, ...args].map(quoteArg).join(' ');
+    }
+
+    function springFields(editor) {
+      const args = editor.argsText.split('\n');
+      const gradle = args.some(arg => /(?:^|:)bootRun$/.test(arg));
+      const maven = args.includes('spring-boot:run');
+      if (!gradle && !maven && !['spring', 'idea'].includes(editor.kind)) return null;
+      if (gradle === maven || (gradle && args.includes('--args'))) return {warning: '无法唯一识别启动任务或参数格式，请使用下方原始参数编辑。'};
+      const fields = [
+        ['Profile', 'envText', 'SPRING_PROFILES_ACTIVE='],
+        ['JDK 目录', 'envText', 'JAVA_HOME='],
+        ['程序参数', 'argsText', gradle ? '--args=' : '-Dspring-boot.run.arguments='],
+      ];
+      if (maven) fields.push(['JVM 参数', 'argsText', '-Dspring-boot.run.jvmArguments=']);
+      const inputs = [];
+      for (const [label, key, prefix] of fields) {
+        const lines = editor[key] ? editor[key].split('\n') : [];
+        const matches = lines.filter(line => line.startsWith(prefix));
+        if (matches.length > 1 || lines.some(line => !line.startsWith(prefix) && line.split('=')[0].trim() === prefix.slice(0, -1))) {
+          return {warning: `${label} 重复或格式不标准，请使用下方原始参数编辑。`};
+        }
+        const index = matches.length ? lines.indexOf(matches[0]) : -1;
+        inputs.push({label, key, value: matches[0]?.slice(prefix.length) || '', change(value) {
+          const next = lines.slice();
+          const insert = index >= 0 ? index : key === 'argsText' && maven ? lines.indexOf('spring-boot:run') : lines.length;
+          next.splice(insert, index >= 0 ? 1 : 0, ...(value ? [prefix + value] : []));
+          return next.join('\n');
+        }});
+      }
+      return {inputs, warning: gradle ? 'Gradle bootRun 不支持直接传入 JVM 参数，请在构建脚本中配置。' : ''};
     }
 
     function evidenceLabel(meta) {
@@ -251,11 +314,6 @@ window.__ModuleLoader__.load({
       if (meta.modulePath) rows.push(['任务路径', meta.modulePath]);
       if (meta.mainClass) rows.push(['启动类', meta.mainClass]);
       if (meta.evidence) rows.push(['识别依据', evidenceLabel(meta)]);
-      if (meta.jdkDisplay) rows.push(['JDK', meta.jdkDisplay]);
-      else if (meta.jdk) rows.push(['JDK', meta.jdk]);
-      if (meta.activeProfiles) rows.push(['Spring Profile', meta.activeProfiles]);
-      if (meta.jvmOptions) rows.push(['JVM 参数', meta.jvmOptions]);
-      if (meta.programArgs) rows.push(['程序参数', meta.programArgs]);
       if (meta.beforeLaunch && meta.beforeLaunch.length) rows.push(['启动前任务', meta.beforeLaunch.join('、')]);
       if (meta.packageManager) rows.push(['包管理器', meta.packageManager]);
       if (meta.sourceFile && meta.evidence !== 'IDEA') rows.push(['来源文件', meta.sourceFile]);
@@ -738,7 +796,8 @@ window.__ModuleLoader__.load({
         setTab('configs');
       };
 
-      const openEdit = (config) => {
+      const openEdit = (config, copy = false) => {
+        if (copy) config = copyDraft(config);
         setError('');
         setNotice('');
         setConfirmDelete(null);
@@ -746,7 +805,7 @@ window.__ModuleLoader__.load({
           ...config,
           argsText: (config.args || []).join('\n'),
           envText: Object.entries(config.env || {}).map(([key, value]) => `${key}=${value}`).join('\n'),
-          isNew: false, original: config, clearIssues: false,
+          isNew: copy, original: config, clearIssues: false,
         });
         setTab('configs');
       };
@@ -757,18 +816,21 @@ window.__ModuleLoader__.load({
         setError('');
         setNotice('');
         try {
-          const args = String(editing.argsText || '').split('\n').map(line => line.replace(/\r$/, ''))
-            .filter(line => line.trim().length > 0);
-          const env = {};
+          const originalArgs = editing.original?.args || [];
+          const args = editing.argsText === originalArgs.join('\n') ? originalArgs :
+            editing.argsText.split('\n').map(line => line.replace(/\r$/, '')).filter(line => line.trim().length > 0);
+          const env = Object.create(null);
           for (const line of String(editing.envText || '').split('\n')) {
             if (!line.trim()) continue;
             const index = line.indexOf('=');
             if (index <= 0) throw new Error(`环境变量格式应为 KEY=VALUE：${line}`);
             const key = line.slice(0, index).trim();
             if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`环境变量名无效：${key}`);
+            if (Object.hasOwn(env, key)) throw new Error(`环境变量 ${key} 重复，请只保留一行。`);
             env[key] = line.slice(index + 1);
           }
           const config = {...(editing.original || {}),
+            group: editing.group || '',
             id: editing.id, kind: editing.kind || editing.original?.kind || 'command',
             name: String(editing.name || '').trim(), cwd: String(editing.cwd || '.').trim() || '.',
             command: String(editing.command || ''), args, env};
@@ -785,9 +847,9 @@ window.__ModuleLoader__.load({
           if (!config.name) throw new Error('请填写配置名称。');
           if (!config.command.trim() && config.issues.length === 0) throw new Error('请填写启动命令，或保留识别问题作为草稿保存。');
           setBusy(`editor:${config.id}`);
-          await rpc(sessionId, 'save', {config});
+          const saved = await rpc(sessionId, 'save', {config});
           await refresh();
-          setSelectedId(config.id);
+          setSelectedId(saved.config.id);
           setEditing(null);
           setTab('configs');
           setNotice(config.issues.length ? '草稿已保存。处理识别问题后才能运行。' : '配置已保存。');
@@ -812,13 +874,19 @@ window.__ModuleLoader__.load({
 
       const renderEditor = () => {
         const e = editing;
-        const update = (key) => event => setEditing(previous => ({...previous, [key]: event.target.value}));
+        const update = (key, transform) => event => {
+          const value = transform ? transform(event.target.value) : event.target.value;
+          setEditing(previous => ({...previous, [key]: value}));
+        };
+        const spring = springFields(e);
         const hasIssues = e.issues && e.issues.length > 0;
         return h('form', {className: 'dpr-editor', onSubmit: saveEditor},
           h('div', {className: 'dpr-editor-head'},
             h('h3', null, e.isNew ? '新建启动配置' : '编辑启动配置'),
             h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', onClick: () => { setEditing(null); setError(''); }}, '取消')),
           h(Issues, {issues: e.issues, error: true}),
+          h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '分组'),
+            h('input', {className: 'dpr-input', value: e.group || '', maxLength: 80, onChange: update('group'), placeholder: '未分组'})),
           h('div', {className: 'dpr-form-grid'},
             h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '配置名称'),
               h('input', {className: 'dpr-input', value: e.name, onChange: update('name'), placeholder: '例如：订单服务', autoFocus: e.isNew})),
@@ -827,7 +895,11 @@ window.__ModuleLoader__.load({
               h('span', {className: 'dpr-hint'}, '相对于当前项目的路径，例如 . 或 apps/web。'))),
           h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动命令'),
             h('input', {className: 'dpr-input', value: e.command, onChange: update('command'), placeholder: '例如：pnpm dev 或 ./mvnw spring-boot:run'}),
-            h('span', {className: 'dpr-hint'}, '直接执行程序，不经过 shell。相对路径命令按工作目录解析。')),
+             h('span', {className: 'dpr-hint'}, '直接执行程序，不经过 shell。相对路径命令按工作目录解析。')),
+          spring?.inputs && h('div', {className: 'dpr-form-grid'}, spring.inputs.map(field =>
+            h('label', {key: field.label, className: 'dpr-field'}, h('span', {className: 'dpr-label'}, field.label),
+              h('input', {className: 'dpr-input', value: field.value, onChange: update(field.key, field.change)})))),
+          spring?.warning && h('span', {className: 'dpr-hint'}, spring.warning),
           h('div', {className: 'dpr-form-grid'},
             h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '参数'),
               h('textarea', {className: 'dpr-textarea', value: e.argsText, onChange: update('argsText'), placeholder: '每行一个参数，例如：\n--server.port=8080\n--spring.profiles.active=dev'}),
@@ -835,6 +907,8 @@ window.__ModuleLoader__.load({
             h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '环境变量'),
               h('textarea', {className: 'dpr-textarea', value: e.envText, onChange: update('envText'), placeholder: '每行一个 KEY=VALUE，例如：\nSPRING_PROFILES_ACTIVE=dev'}),
               h('span', {className: 'dpr-hint'}, '值会随配置保存在本机，不会显示在命令预览中。'))),
+          h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '命令预览（隐藏自定义参数值）'),
+            h('code', {className: 'dpr-code'}, commandLine({command: e.command, args: e.argsText.split('\n').filter(arg => arg.trim())}))),
           hasIssues ? h('label', {className: 'dpr-check'},
             h('input', {type: 'checkbox', checked: !!e.clearIssues, onChange: event => setEditing(previous => ({...previous, clearIssues: event.target.checked}))}),
             h('span', null, '我已核对并处理以上识别问题；确认允许保存并运行此配置（清除问题列表）。')) : null,
@@ -882,6 +956,8 @@ window.__ModuleLoader__.load({
                 busy === `restart:${config.id}` ? '重启中…' : '重启'),
               h('button', {type: 'button', className: 'dpr-btn', disabled: busy !== '' || active,
                 onClick: () => openEdit(config)}, '编辑'),
+              h('button', {type: 'button', className: 'dpr-btn', disabled: !!busy,
+                onClick: () => openEdit(config, true)}, '复制'),
               h('button', {type: 'button', className: 'dpr-btn dpr-btn-danger', disabled: busy !== '' || active,
                 onClick: () => setConfirmDelete(config.id)}, '删除'))),
           confirmDelete === config.id ? h('div', {className: 'dpr-confirm', role: 'alertdialog'},
@@ -947,7 +1023,7 @@ window.__ModuleLoader__.load({
                 h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: !sessionId || !!busy, onClick: openNew}, '+ 新建')),
               h('div', {className: 'dpr-config-list'},
                 configs.length === 0 ? h('div', {className: 'dpr-side-empty'}, loading ? '正在读取…' : '还没有配置。扫描项目或手动新建。') :
-                  configs.map(config => {
+                  grouped(configs, config => {
                     const itemRun = runs[config.id] || {status: 'idle'};
                     return h('button', {key: config.id, type: 'button', className: 'dpr-config-item' + (config.id === selectedId && tab === 'configs' && !editing ? ' dpr-active' : ''),
                       'aria-current': config.id === selectedId ? 'true' : undefined,
@@ -1180,7 +1256,7 @@ window.__ModuleLoader__.load({
               h('div', {className: 'dpr-menu-separator'}),
               h('button', {type: 'button', className: 'dpr-menu-action', 'aria-expanded': allOpen,
                 onClick: () => setAllOpen(value => !value)}, h(ChevronIcon), `全部配置 ${configs.length}`),
-              allOpen ? h('div', {className: 'dpr-menu-all'}, configs.map(config => renderRow(config, 'all-'))) : null,
+              allOpen ? h('div', {className: 'dpr-menu-all'}, grouped(configs, config => renderRow(config, 'all-'))) : null,
               h('div', {className: 'dpr-menu-separator'}),
               h('button', {type: 'button', className: 'dpr-menu-action', onClick: () => openPanel(selectedId)}, '编辑配置…')))) : null;
 

@@ -80,6 +80,11 @@ function normalizeConfig(rootReal, input, cwd) {
   }
   assertString(config.name, '配置名称', 200);
   config.name = config.name.trim();
+  if (config.group !== undefined) {
+    assertString(config.group, '分组', 80, true);
+    config.group = config.group.trim();
+    if (!config.group) delete config.group;
+  }
   assertString(config.command ?? '', '启动命令', 4096, true);
   config.command = config.command ?? '';
   if (config.args === undefined) config.args = [];
