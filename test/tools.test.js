@@ -303,3 +303,26 @@ test('Host route returns the real error for an oversize request', async () => {
   assert.equal(res.status, 200);
   assert.equal(JSON.parse(res.body).error, '请求内容过大。');
 });
+
+test('tool reports safe readiness and compound errors so the model can correct input', async t => {
+  const root = await tempDir();
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  const tool = createProjectRunTool({workingDirectory: {get: () => root}}, app);
+  const call = (action, data) => tool.execute({action, ...data}, {agent: {session: {}}});
+  await assert.rejects(call('save', {config: {name: 'x', command: process.execPath, readiness: {type: 'tcp', port: 0}}}), /就绪端口/);
+  await assert.rejects(call('save', {config: {name: 'x', command: process.execPath, readiness: {type: 'http', url: 'http://example.com'}}}), /本机 HTTP/);
+  const idle = ['-e', 'setInterval(()=>{},1000)'];
+  const api = (await call('save', {config: {name: 'api', command: process.execPath, args: idle}})).config.id;
+  const web = (await call('save', {config: {name: 'web', command: process.execPath, args: idle}})).config.id;
+  await assert.rejects(call('saveCompound', {compound: {name: 'c', members: [
+    {id: api, dependsOn: [web]}, {id: web, dependsOn: [api]},
+  ]}}), /循环依赖/);
+  await assert.rejects(call('saveCompound', {compound: {name: 'c', members: [{id: 'missing', dependsOn: []}]}}), /找不到组合成员/);
+  await assert.rejects(call('startCompound', {id: 'missing'}), /找不到该启动组合/);
+  const {compound} = await call('saveCompound', {compound: {name: 'c', members: [{id: api, dependsOn: []}]}});
+  await call('startCompound', {id: compound.id});
+  await assert.rejects(call('startCompound', {id: compound.id}), /请先停止组合/);
+  await assert.rejects(call('saveCompound', {compound: {name: 'c2', id: compound.id, members: [{id: web, dependsOn: []}]}}), /停止组合/);
+  await call('stopCompound', {id: compound.id});
+});

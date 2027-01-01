@@ -5,7 +5,8 @@ const path = require('node:path');
 const {spawn} = require('node:child_process');
 const {createHash, randomUUID} = require('node:crypto');
 const {StringDecoder} = require('node:string_decoder');
-const {normalizeReadiness, endpoint, assertPortFree, monitorReadiness} = require('./readiness');
+const {normalizeReadiness, endpoint, portBusy, assertPortFree, monitorReadiness} = require('./readiness');
+const {ownsListener} = require('./ports');
 
 const MAX_LOG = 128 * 1024;
 const MAX_ARGS = 1000;
@@ -508,7 +509,16 @@ function createRunner(storageDir, options = {}) {
       const current = runFor(rootReal, id);
       if (current?.status === 'running') {
         const {command, target} = await prepareStart(rootReal, config);
-        if (target && target.key !== current.target?.key) await checkPort(target);
+        if (target) {
+          const sameTarget = current.target?.key === target.key;
+          if (reserved.has(target.key) && !sameTarget) {
+            throw new Error(`端口 ${target.port} 已被其他运行配置占用。`);
+          }
+          // The old process itself may hold the new readiness port; stopping it frees the port.
+          if (await portBusy(target) && !(await ownsListener(current, target))) {
+            throw new Error(`端口 ${target.port} 已被占用，未启动新进程。`);
+          }
+        }
         if (path.isAbsolute(command)) {
           const executable = await fs.stat(command).catch(() => null);
           if (!executable?.isFile()) throw new Error('启动文件不可用，未停止原进程。');

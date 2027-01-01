@@ -126,3 +126,66 @@ test('timeout does not kill the process; early clean exit fails readiness', asyn
   assert.equal(early.readiness, 'failed');
   assert.match(early.error, /就绪前退出/);
 });
+
+test('adding a readiness probe for the running service own port allows restart', async t => {
+  const {runner, root, save, wait} = await setup(t);
+  const probe = await listen(t);
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const script = `require('http').createServer((q, r) => r.end('ok')).listen(${port}, '127.0.0.1'); ${live}`;
+  await save(null, script);
+  const first = await runner.start(root, 'service');
+  await delay(150);
+  await runner.save(root, {id: 'service', readiness: {type: 'http', url: `http://127.0.0.1:${port}/health`, timeoutMs: 3000}}, true);
+  const next = await runner.restart(root, 'service');
+  assert.notEqual(next.runId, first.runId);
+  await wait(s => s.readiness === 'ready');
+});
+
+test('restart keeps the old process alive when its probe failed and another process took the port', async t => {
+  const {runner, root, save, wait} = await setup(t);
+  const probe = await listen(t);
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  await save({type: 'http', url: `http://127.0.0.1:${port}/health`, timeoutMs: 120}, live);
+  const first = await runner.start(root, 'service');
+  await wait(s => s.readiness === 'failed');
+  const external = net.createServer(socket => socket.end());
+  external.listen(port, '127.0.0.1');
+  await once(external, 'listening');
+  t.after(() => { if (external.listening) external.close(); });
+  await assert.rejects(runner.restart(root, 'service'), /占用/);
+  const current = await runner.log(root, 'service');
+  assert.equal(current.runId, first.runId);
+  assert.equal(current.status, 'running');
+});
+
+test('a listener on another loopback address does not make the restart port owned', async t => {
+  const {runner, root, save, wait} = await setup(t);
+  const probe = await listen(t);
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const v6 = net.createServer(socket => socket.end());
+  try {
+    await new Promise((resolve, reject) => {
+      v6.once('error', reject);
+      v6.listen(port, '::1', resolve);
+    });
+  } catch (error) {
+    t.skip(`::1 unavailable: ${error.code || error.message}`);
+    return;
+  }
+  await new Promise(resolve => v6.close(resolve));
+  await save(null, `require('net').createServer().listen(${port}, '::1'); ${live}`);
+  const first = await runner.start(root, 'service');
+  await delay(150);
+  const external = net.createServer(socket => socket.end());
+  external.listen(port, '127.0.0.1');
+  await once(external, 'listening');
+  t.after(() => { if (external.listening) external.close(); });
+  await runner.save(root, {id: 'service', readiness: {type: 'tcp', port, timeoutMs: 2000}}, true);
+  await assert.rejects(runner.restart(root, 'service'), /占用/);
+  const current = await runner.log(root, 'service');
+  assert.equal(current.runId, first.runId);
+  assert.equal(current.status, 'running');
+});

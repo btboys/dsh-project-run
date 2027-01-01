@@ -219,3 +219,25 @@ test('scan refreshes legacy default names while preserving custom names', async 
   assert.equal(byId.get('old-spring'), `${path.basename(root)} · App`);
   assert.deepEqual(scanned.warnings, []);
 });
+
+test('a saved same-name copy stays independent through rescans and never overwrites the original', async t => {
+  const root = await tempDir('copy-scan-');
+  const app = createApplication(await tempDir('copy-store-'));
+  t.after(() => app.dispose());
+  await writeFiles(root, {'package.json': JSON.stringify({scripts: {dev: 'vite'}})});
+  const first = await app.dispatch(root, {op: 'scan'});
+  const original = first.configs[0];
+  const source = require('node:fs').readFileSync(require.resolve('../client.js'), 'utf8');
+  const {copyDraft} = new Function(source.slice(source.indexOf('function quoteArg'), source.indexOf('function evidenceLabel')) + 'return {copyDraft};')();
+  const draft = copyDraft(original);
+  assert.notEqual(draft.id, original.id);
+  const saved = await app.dispatch(root, {op: 'save', config: {...draft, name: original.name, issues: []}});
+  assert.equal(saved.config.id, draft.id);
+  const again = await app.dispatch(root, {op: 'scan'});
+  assert.equal(again.configs.length, 2);
+  const byId = new Map(again.configs.map(config => [config.id, config]));
+  assert.deepEqual(byId.get(original.id).args, original.args);
+  assert.equal(byId.get(original.id).metadata.script, 'dev');
+  assert.equal(byId.get(draft.id).metadata, undefined);
+  assert.equal(byId.get(draft.id).cwd, '.');
+});

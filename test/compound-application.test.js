@@ -66,4 +66,7 @@ test('real compound waits for independent service and preserves its instance thr
   assert.equal(final.api.runId, api.runId);
   assert.equal(final.api.status, 'running');
   assert.notEqual(final.web.status, 'running');
+  const stopped = (await call('list')).compoundRuns[id];
+  assert.ok(['ready', 'running'].includes(stopped.members.api.status));
+  assert.equal(stopped.members.web.status, 'stopped');
 });

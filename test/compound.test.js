@@ -111,3 +111,20 @@ test('timeout keeps ownership and failed shutdown prevents duplicate launches', 
   await manager.stop('root', group);
   await wait('stopped');
 });
+
+test('stopping a compound still reports a reused independent service as running', async t => {
+  const {runs, manager} = fixture(t);
+  runs.db = {runId: 'existing', status: 'running', readiness: 'ready'};
+  const single = {id: 'solo', members: [{id: 'db', dependsOn: []}]};
+  const snapshot = () => manager.list('root', runs).solo;
+  await manager.start('root', single);
+  for (let i = 0; i < 100 && snapshot()?.status !== 'running'; i++) await delay(10);
+  assert.equal(snapshot().members.db.status, 'ready');
+  await manager.stop('root', single);
+  for (let i = 0; i < 100 && snapshot()?.status !== 'stopped'; i++) await delay(10);
+  const stopped = snapshot();
+  assert.equal(stopped.status, 'stopped');
+  assert.equal(stopped.members.db.status, 'ready');
+  assert.equal(stopped.members.db.owned, false);
+  assert.equal(runs.db.runId, 'existing');
+});

@@ -251,6 +251,47 @@ window.__ModuleLoader__.load({
       return /^(?:spring-boot:run|(?:[\w.:-]+:)?bootRun|--console=plain|-f|-p|run|dev|start|serve)$/.test(arg);
     }
 
+    function envEncode(value) {
+      return String(value).replace(/\\(?=[\\nr\r\n])/g, '\\\\').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+    }
+
+    function envDecode(value) {
+      let out = '';
+      for (let i = 0; i < value.length; i++) {
+        if (value[i] === '\\' && i + 1 < value.length) {
+          const next = value[i + 1];
+          if (next === '\\') { out += '\\'; i++; continue; }
+          if (next === 'n') { out += '\n'; i++; continue; }
+          if (next === 'r') { out += '\r'; i++; continue; }
+        }
+        out += value[i];
+      }
+      return out;
+    }
+
+    function envToText(env) {
+      return Object.entries(env || {}).map(([key, value]) => `${key}=${envEncode(value)}`).join('\n');
+    }
+
+    function parseEnvText(text) {
+      const env = Object.create(null);
+      for (const line of String(text || '').split('\n')) {
+        if (!line.trim()) continue;
+        const index = line.indexOf('=');
+        if (index <= 0) throw new Error(`环境变量格式应为 KEY=VALUE：${line}`);
+        const key = line.slice(0, index).trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`环境变量名无效：${key}`);
+        if (Object.hasOwn(env, key)) throw new Error(`环境变量 ${key} 重复，请只保留一行。`);
+        env[key] = envDecode(line.slice(index + 1));
+      }
+      return env;
+    }
+
+    function newConfigId() {
+      const uuid = typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : '';
+      return uuid ? `config-${uuid}` : `config-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+
     function copyDraft(config) {
       const {name, group, cwd, kind, command, args = []} = config;
       const kept = args.filter((arg, i) => {
@@ -264,44 +305,349 @@ window.__ModuleLoader__.load({
       const executable = /\s|=|@/.test(command) ? '' : command;
       const issues = !executable || config.issues?.length || kept.length !== args.length || Object.keys(config.env || {}).length || config.readiness
         ? ['副本未复制环境变量、自定义参数、就绪检测和原识别信息。请补全并核对启动配置。'] : [];
-      return {name: `${name}（副本）`, group, cwd, kind, command: executable, args: kept, env: {}, issues};
+      return {id: newConfigId(), name: `${name}（副本）`, group, cwd, kind, command: executable, args: kept, env: {}, issues};
+    }
+
+    const SECRET_SEGMENTS = new Set(['password', 'passwd', 'pwd', 'pass', 'secret', 'token', 'apikey', 'accesskey',
+      'credential', 'credentials', 'authorization', 'cookie', 'bearer']);
+
+    function isSecretKey(key) {
+      const text = String(key).replace(/^-+/, '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2');
+      const parts = text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+      if (!parts.length) return false;
+      if (SECRET_SEGMENTS.has(parts[parts.length - 1])) return true;
+      return parts.length > 1 && SECRET_SEGMENTS.has(parts.slice(-2).join(''));
+    }
+
+    function maskUrlCredentials(text) {
+      return String(text)
+        .replace(/\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^\s/@]+)@/g, '$1•••@')
+        .replace(/([?&][^=&#\s"']*(?:password|passwd|secret|token|api[-_]?key|access[-_]?key|credential|authorization|cookie)[^=&#\s"']*=)([^&#\s"']*)/gi, '$1•••');
+    }
+
+    function lineTokens(line) {
+      const tokens = [];
+      let i = 0;
+      while (i < line.length) {
+        while (i < line.length && /\s/.test(line[i])) i++;
+        if (i >= line.length) break;
+        const start = i;
+        let quote = '';
+        while (i < line.length) {
+          const ch = line[i];
+          if (quote) {
+            if (ch === '\\' && i + 1 < line.length) { i += 2; continue; }
+            if (ch === quote) quote = '';
+            i++;
+          } else if ((ch === '"' || ch === "'") && (i === start || line[i - 1] === '=')) {
+            let closing = false;
+            for (let j = i + 1; j < line.length; j++) {
+              if (line[j] === '\\') { j++; continue; }
+              if (line[j] === ch) { closing = true; break; }
+            }
+            if (closing) quote = ch;
+            i++;
+          }
+          else if (/\s/.test(ch)) break;
+          else i++;
+        }
+        tokens.push({start, end: i, raw: line.slice(start, i)});
+      }
+      return tokens;
+    }
+
+    function maskLine(line) {
+      const tokens = lineTokens(line);
+      let out = '';
+      let cursor = 0;
+      for (let index = 0; index < tokens.length; index++) {
+        const token = tokens[index];
+        const quoted = /^(["'])([\s\S]*)\1$/.exec(token.raw);
+        const q = quoted ? quoted[1] : '';
+        const raw = quoted ? quoted[2] : token.raw;
+        const emit = text => {
+          out += line.slice(cursor, token.start) + text;
+          cursor = token.end;
+        };
+        const wrapper = ['-Dspring-boot.run.arguments=', '-Dspring-boot.run.jvmArguments=', '--args=']
+          .find(prefix => raw.startsWith(prefix));
+        if (wrapper) {
+          const after = token.end < line.length ? maskSecrets(line.slice(token.end)) : '';
+          out += line.slice(cursor, token.start) + q + wrapper + maskSecrets(raw.slice(wrapper.length)) + q + after;
+          cursor = line.length;
+          break;
+        }
+        const eq = /^(-{0,2}[A-Za-z0-9_.-]+)(=)([\s\S]*)$/.exec(raw);
+        if (eq) {
+          if (isSecretKey(eq[1])) { emit(q + eq[1] + '=•••' + q); continue; }
+          const header = /^(.*?)\s*:\s*$/.exec(eq[3]);
+          if (header && isSecretKey(header[1])) {
+            emit(q + eq[1] + '=' + eq[3] + q);
+            const gap = line.slice(token.end);
+            out += gap ? (/^\s+/.test(gap) ? ' ' : '') + '•••' : '';
+            cursor = line.length;
+            break;
+          }
+          emit(q + eq[1] + '=' + maskSecrets(eq[3]) + q);
+          continue;
+        }
+        const colon = /^(-{0,2}[A-Za-z0-9_.-]+)(:)([\s\S]*)$/.exec(raw);
+        if (colon && isSecretKey(colon[1])) {
+          if (colon[3]) { emit(q + colon[1] + ':•••' + q); continue; }
+          const gap = line.slice(token.end);
+          out += line.slice(cursor, token.start) + q + raw + q;
+          cursor = line.length;
+          if (gap) out += (/^\s+/.test(gap) ? ' ' : '') + '•••';
+          break;
+        }
+        if (/^-{1,2}[A-Za-z0-9_.-]+$/.test(raw) && isSecretKey(raw)) {
+          const next = tokens[index + 1];
+          if (next) {
+            out += line.slice(cursor, token.start) + q + raw + q + line.slice(token.end, next.start) + '•••';
+            cursor = next.end;
+            index++;
+            continue;
+          }
+        }
+        if (quoted) emit(q + maskSecrets(raw) + q);
+      }
+      if (cursor < line.length) out += line.slice(cursor);
+      return out;
+    }
+
+    function maskSecrets(text) {
+      return maskUrlCredentials(String(text == null ? '' : text).split('\n').map(maskLine).join('\n'));
+    }
+
+    function maskedArg(arg) {
+      const text = String(arg == null ? '' : arg);
+      const wrapper = /^(-Dspring-boot\.run\.(?:arguments|jvmArguments)|--args)=([\s\S]*)$/.exec(text);
+      if (wrapper) return wrapper[1] + '=' + maskSecrets(wrapper[2]);
+      const eq = /^(-{0,2}[A-Za-z0-9_.-]+)(=)([\s\S]*)$/.exec(text);
+      if (eq && isSecretKey(eq[1])) return eq[1] + '=•••';
+      return maskSecrets(text);
     }
 
     function commandLine(config) {
       if (!config || !config.command) return '(尚未生成启动命令)';
-      const args = (config.args || []).map(arg => safeArg(arg) ? arg :
-        (/^(?:--args|-Dspring-boot\.run\.(?:main-class|arguments|jvmArguments))=/.exec(arg)?.[0] || '') + '•••');
-      return [/\s|=|@/.test(config.command) ? '•••' : config.command, ...args].map(quoteArg).join(' ');
+      const rawArgs = config.args || [];
+      const args = [];
+      for (let i = 0; i < rawArgs.length; i++) {
+        const arg = String(rawArgs[i] == null ? '' : rawArgs[i]);
+        args.push(maskedArg(arg));
+        if (/^-{1,2}[A-Za-z0-9_.-]+$/.test(arg) && isSecretKey(arg) && i + 1 < rawArgs.length) {
+          args.push('•••');
+          i++;
+        }
+      }
+      return [maskSecrets(config.command), ...args].map(quoteArg).join(' ');
+    }
+
+    function unwrapQuoted(text) {
+      const match = /^(['"])([\s\S]*)\1$/.exec(text);
+      return match ? {quote: match[1], inner: match[2]} : {quote: '', inner: text};
+    }
+
+    function splitQuotedTokens(text) {
+      const tokens = [];
+      let i = 0;
+      while (i < text.length) {
+        while (i < text.length && /\s/.test(text[i])) i++;
+        if (i >= text.length) break;
+        const start = i;
+        let value = '';
+        let quote = '';
+        while (i < text.length) {
+          const ch = text[i];
+          if (quote) {
+            if (ch === '\\' && i + 1 < text.length) { value += text[i + 1]; i += 2; continue; }
+            if (ch === quote) { quote = ''; i++; continue; }
+            value += ch; i++;
+          } else if (ch === '"' || ch === "'") { quote = ch; i++; }
+          else if (/\s/.test(ch)) break;
+          else { value += ch; i++; }
+        }
+        tokens.push({raw: text.slice(start, i), value});
+      }
+      return tokens;
+    }
+
+    function profileSources(envLines, argsLines) {
+      const sources = [];
+      const envPrefix = 'SPRING_PROFILES_ACTIVE=';
+      for (let i = 0; i < envLines.length; i++) {
+        if (!envLines[i].startsWith(envPrefix)) continue;
+        sources.push({
+          key: 'envText',
+          value: envLines[i].slice(envPrefix.length),
+          change(next) {
+            const lines = envLines.slice();
+            lines.splice(i, 1, ...(next ? [envPrefix + next] : []));
+            return lines.join('\n');
+          },
+        });
+      }
+      const direct = ['-Dspring-boot.run.profiles=', '-Dspring.profiles.active=', '--spring.profiles.active='];
+      for (let i = 0; i < argsLines.length; i++) {
+        const line = argsLines[i];
+        for (const prefix of direct) {
+          if (!line.startsWith(prefix)) continue;
+          sources.push({
+            key: 'argsText',
+            value: line.slice(prefix.length),
+            change(next) {
+              const lines = argsLines.slice();
+              lines.splice(i, 1, ...(next ? [prefix + next] : []));
+              return lines.join('\n');
+            },
+          });
+          break;
+        }
+      }
+      const wrappers = [
+        ['-Dspring-boot.run.arguments=', '--spring.profiles.active='],
+        ['--args=', '--spring.profiles.active='],
+        ['-Dspring-boot.run.jvmArguments=', '-Dspring.profiles.active='],
+      ];
+      for (let i = 0; i < argsLines.length; i++) {
+        const line = argsLines[i];
+        for (const [prefix, tokenPrefix] of wrappers) {
+          if (!line.startsWith(prefix)) continue;
+          const {quote, inner} = unwrapQuoted(line.slice(prefix.length));
+          const tokens = splitQuotedTokens(inner);
+          const quoteValue = (rawToken, next) => {
+            const match = new RegExp('^' + tokenPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(["\'])([\\s\\S]*)\\1$').exec(rawToken);
+            const mark = match ? match[1] : (/[\s"']/.test(next) ? '"' : '');
+            if (!mark) return tokenPrefix + next;
+            return tokenPrefix + mark + next.replace(/\\/g, '\\\\').replace(new RegExp(mark, 'g'), '\\' + mark) + mark;
+          };
+          for (const token of tokens) {
+            if (!token.value.startsWith(tokenPrefix)) continue;
+            sources.push({
+              key: 'argsText',
+              value: token.value.slice(tokenPrefix.length),
+              change(next) {
+                const lines = argsLines.slice();
+                const parts = [];
+                for (const item of tokens) {
+                  if (item !== token) parts.push(item.raw);
+                  else if (next) parts.push(quoteValue(token.raw, next));
+                }
+                const value = parts.join(' ');
+                if (value) lines[i] = prefix + (quote ? quote + value + quote : value);
+                else lines.splice(i, 1);
+                return lines.join('\n');
+              },
+            });
+          }
+          break;
+        }
+      }
+      return sources;
     }
 
     function springFields(editor) {
       const args = editor.argsText.split('\n');
-      const gradle = args.some(arg => /(?:^|:)bootRun$/.test(arg));
-      const maven = args.includes('spring-boot:run');
-      if (!gradle && !maven && !['spring', 'idea'].includes(editor.kind)) return null;
-      if (gradle === maven || (gradle && args.includes('--args'))) return {warning: '无法唯一识别启动任务或参数格式，请使用下方原始参数编辑。'};
-      const fields = [
+      const envLines = editor.envText ? editor.envText.split('\n') : [];
+      const gradleTask = args.some(arg => /(?:^|:)bootRun$/.test(arg));
+      const mavenTask = args.includes('spring-boot:run');
+      if (!gradleTask && !mavenTask && !['spring', 'idea'].includes(editor.kind)) return null;
+      if (gradleTask && mavenTask) return {warning: '无法唯一识别启动任务或参数格式，请使用下方原始参数编辑。'};
+      const mavenParams = args.some(arg => arg.startsWith('-Dspring-boot.run.'));
+      const gradleParams = args.some(arg => arg.startsWith('--args='));
+      let gradle = gradleTask;
+      let maven = mavenTask;
+      if (!gradle && !maven) {
+        if (gradleParams && mavenParams) return {warning: '无法唯一识别启动任务或参数格式，请使用下方原始参数编辑。'};
+        if (gradleParams) gradle = true;
+        else if (mavenParams) maven = true;
+        else if (editor.metadata?.tool === 'gradle') gradle = true;
+        else maven = true;
+      }
+      if (gradle && args.includes('--args')) return {warning: '无法唯一识别启动任务或参数格式，请使用下方原始参数编辑。'};
+      const programPrefix = gradle ? '--args=' : '-Dspring-boot.run.arguments=';
+      const checks = [
         ['Profile', 'envText', 'SPRING_PROFILES_ACTIVE='],
         ['JDK 目录', 'envText', 'JAVA_HOME='],
-        ['程序参数', 'argsText', gradle ? '--args=' : '-Dspring-boot.run.arguments='],
+        ['程序参数', 'argsText', programPrefix],
       ];
-      if (maven) fields.push(['JVM 参数', 'argsText', '-Dspring-boot.run.jvmArguments=']);
-      const inputs = [];
-      for (const [label, key, prefix] of fields) {
-        const lines = editor[key] ? editor[key].split('\n') : [];
+      if (maven) checks.push(['JVM 参数', 'argsText', '-Dspring-boot.run.jvmArguments=']);
+      for (const [label, key, prefix] of checks) {
+        const lines = key === 'envText' ? envLines : args;
         const matches = lines.filter(line => line.startsWith(prefix));
         if (matches.length > 1 || lines.some(line => !line.startsWith(prefix) && line.split('=')[0].trim() === prefix.slice(0, -1))) {
           return {warning: `${label} 重复或格式不标准，请使用下方原始参数编辑。`};
         }
+      }
+      const warnings = [];
+      if (gradle) warnings.push('Gradle bootRun 不支持直接传入 JVM 参数，请在构建脚本中配置。');
+      const inputs = [];
+      const sources = profileSources(envLines, args);
+      if (sources.length > 1) {
+        warnings.push('Profile 在多个位置重复或冲突，请使用下方原始参数编辑。');
+        inputs.push({label: 'Profile', key: sources[0].key, value: sources[0].value, disabled: true,
+          change() { return sources[0].key === 'envText' ? envLines.join('\n') : args.join('\n'); }});
+      } else if (sources.length === 1) {
+        const source = sources[0];
+        inputs.push({label: 'Profile', key: source.key, value: source.value, change(value) { return source.change(value); }});
+      } else {
+        inputs.push({label: 'Profile', key: 'envText', value: '', change(value) {
+          if (!value) return envLines.join('\n');
+          return envLines.concat(`SPRING_PROFILES_ACTIVE=${value}`).join('\n');
+        }});
+      }
+      const field = (label, key, prefix, lines, beforeTask) => {
+        const matches = lines.filter(line => line.startsWith(prefix));
         const index = matches.length ? lines.indexOf(matches[0]) : -1;
         inputs.push({label, key, value: matches[0]?.slice(prefix.length) || '', change(value) {
           const next = lines.slice();
-          const insert = index >= 0 ? index : key === 'argsText' && maven ? lines.indexOf('spring-boot:run') : lines.length;
+          let insert = index;
+          if (insert < 0) {
+            insert = lines.length;
+            if (beforeTask) {
+              const task = lines.indexOf('spring-boot:run');
+              if (task >= 0) insert = task;
+            }
+          }
           next.splice(insert, index >= 0 ? 1 : 0, ...(value ? [prefix + value] : []));
           return next.join('\n');
         }});
+      };
+      field('JDK 目录', 'envText', 'JAVA_HOME=', envLines, false);
+      field('程序参数', 'argsText', programPrefix, args, maven);
+      if (maven) field('JVM 参数', 'argsText', '-Dspring-boot.run.jvmArguments=', args, true);
+      if (editor.metadata && editor.metadata.tool == null && !gradleTask && !mavenTask && args.some(arg => arg.startsWith('-Dspring-boot.run.'))) {
+        warnings.push('未识别构建工具，程序/JVM 参数按 Maven 格式填入，请核对启动任务与格式。');
       }
-      return {inputs, warning: gradle ? 'Gradle bootRun 不支持直接传入 JVM 参数，请在构建脚本中配置。' : ''};
+      return {inputs, warning: warnings.join(' ')};
+    }
+
+    function withMetadataDefaults(config) {
+      const meta = config.metadata;
+      if (!meta || meta.fieldsApplied || !(config.issues && config.issues.length) || !['spring', 'idea'].includes(config.kind)) {
+        return {args: [...(config.args || [])], env: {...(config.env || {})}};
+      }
+      const args = [...(config.args || [])];
+      const env = {...(config.env || {})};
+      const hasArg = prefix => args.some(arg => arg.startsWith(prefix));
+      const insert = value => {
+        const task = args.findIndex(arg => arg === 'spring-boot:run' || /(?:^|:)bootRun$/.test(arg));
+        if (task >= 0) args.splice(task, 0, value);
+        else args.push(value);
+      };
+      const gradle = meta.tool === 'gradle' || args.some(arg => /(?:^|:)bootRun$/.test(arg));
+      const programLine = meta.programArgs && !hasArg('-Dspring-boot.run.arguments=') && !hasArg('--args=')
+        ? (gradle ? '--args=' : '-Dspring-boot.run.arguments=') + meta.programArgs : '';
+      const jvmLine = meta.jvmOptions && !gradle && !hasArg('-Dspring-boot.run.jvmArguments=')
+        ? '-Dspring-boot.run.jvmArguments=' + meta.jvmOptions : '';
+      const candidates = [...args, ...(programLine ? [programLine] : []), ...(jvmLine ? [jvmLine] : [])];
+      if (meta.jdk && !Object.hasOwn(env, 'JAVA_HOME')) env.JAVA_HOME = meta.jdk;
+      if (meta.activeProfiles && !Object.hasOwn(env, 'SPRING_PROFILES_ACTIVE') && profileSources([], candidates).length === 0) {
+        env.SPRING_PROFILES_ACTIVE = meta.activeProfiles;
+      }
+      if (programLine) insert(programLine);
+      if (jvmLine) insert(jvmLine);
+      return {args, env};
     }
 
     function evidenceLabel(meta) {
@@ -319,6 +665,13 @@ window.__ModuleLoader__.load({
       if (meta.modulePath) rows.push(['任务路径', meta.modulePath]);
       if (meta.mainClass) rows.push(['启动类', meta.mainClass]);
       if (meta.evidence) rows.push(['识别依据', evidenceLabel(meta)]);
+      if (!meta.fieldsApplied) {
+        if (meta.jdkDisplay) rows.push(['JDK', meta.jdkDisplay]);
+        else if (meta.jdk) rows.push(['JDK', meta.jdk]);
+        if (meta.activeProfiles) rows.push(['Spring Profile', meta.activeProfiles]);
+        if (meta.jvmOptions) rows.push(['JVM 参数', maskSecrets(meta.jvmOptions)]);
+        if (meta.programArgs) rows.push(['程序参数', maskSecrets(meta.programArgs)]);
+      }
       if (meta.beforeLaunch && meta.beforeLaunch.length) rows.push(['启动前任务', meta.beforeLaunch.join('、')]);
       if (meta.packageManager) rows.push(['包管理器', meta.packageManager]);
       if (meta.sourceFile && meta.evidence !== 'IDEA') rows.push(['来源文件', meta.sourceFile]);
@@ -708,7 +1061,7 @@ window.__ModuleLoader__.load({
       return h(React.Fragment, null,
         h('div', {className: 'dpr-detail-head'},
           h('div', null, h('h3', {className: 'dpr-detail-name'}, compound.name),
-            h('div', {className: 'dpr-detail-sub'}, h(Status, {status}), `已启动 ${done}/${members.length}`)),
+            h('div', {className: 'dpr-detail-sub'}, h(Status, {status}), active ? `已启动 ${done}/${members.length}` : `${members.length} 个服务`)),
           h('div', {className: 'dpr-detail-actions'},
             button('启动', active, () => act('startCompound', id), 'dpr-btn-primary'),
             button('停止', !active || status === 'stopping', () => act('stopCompound', id)),
@@ -903,7 +1256,7 @@ window.__ModuleLoader__.load({
         setNotice('');
         setConfirmDelete(null);
         setEditing({
-          id: `manual-${Date.now().toString(36)}`, name: '', cwd: '.', command: '',
+          id: newConfigId(), name: '', cwd: '.', command: '',
           argsText: '', envText: '', kind: 'command', issues: [], isNew: true, original: null, clearIssues: false,
         });
         setTab('configs');
@@ -911,13 +1264,15 @@ window.__ModuleLoader__.load({
 
       const openEdit = (config, copy = false) => {
         if (copy) config = copyDraft(config);
+        const {args, env} = withMetadataDefaults(config);
         setError('');
         setNotice('');
         setConfirmDelete(null);
         setEditing({
           ...config,
-          argsText: (config.args || []).join('\n'),
-          envText: Object.entries(config.env || {}).map(([key, value]) => `${key}=${value}`).join('\n'),
+          args, env,
+          argsText: args.join('\n'),
+          envText: envToText(env),
           isNew: copy, original: config, clearIssues: false,
         });
         setTab('configs');
@@ -932,16 +1287,7 @@ window.__ModuleLoader__.load({
           const originalArgs = editing.original?.args || [];
           const args = editing.argsText === originalArgs.join('\n') ? originalArgs :
             editing.argsText.split('\n').map(line => line.replace(/\r$/, '')).filter(line => line.trim().length > 0);
-          const env = Object.create(null);
-          for (const line of String(editing.envText || '').split('\n')) {
-            if (!line.trim()) continue;
-            const index = line.indexOf('=');
-            if (index <= 0) throw new Error(`环境变量格式应为 KEY=VALUE：${line}`);
-            const key = line.slice(0, index).trim();
-            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`环境变量名无效：${key}`);
-            if (Object.hasOwn(env, key)) throw new Error(`环境变量 ${key} 重复，请只保留一行。`);
-            env[key] = line.slice(index + 1);
-          }
+          const env = parseEnvText(editing.envText);
           const config = {...(editing.original || {}),
             group: editing.group || '',
             readiness: editing.readiness || null,
@@ -960,6 +1306,7 @@ window.__ModuleLoader__.load({
           }
           if (!config.name) throw new Error('请填写配置名称。');
           if (!config.command.trim() && config.issues.length === 0) throw new Error('请填写启动命令，或保留识别问题作为草稿保存。');
+          if (config.metadata && ['spring', 'idea'].includes(config.kind)) config.metadata = {...config.metadata, fieldsApplied: true};
           setBusy(`editor:${config.id}`);
           const saved = await rpc(sessionId, 'save', {config});
           await refresh();
@@ -1012,7 +1359,7 @@ window.__ModuleLoader__.load({
              h('span', {className: 'dpr-hint'}, '直接执行程序，不经过 shell。相对路径命令按工作目录解析。')),
           spring?.inputs && h('div', {className: 'dpr-form-grid'}, spring.inputs.map(field =>
             h('label', {key: field.label, className: 'dpr-field'}, h('span', {className: 'dpr-label'}, field.label),
-              h('input', {className: 'dpr-input', value: field.value, onChange: update(field.key, field.change)})))),
+              h('input', {className: 'dpr-input', value: field.value, disabled: !!field.disabled, onChange: update(field.key, field.change)})))),
           spring?.warning && h('span', {className: 'dpr-hint'}, spring.warning),
           h(ReadinessFields, {value: e.readiness, onChange: readiness => setEditing(previous => ({...previous, readiness}))}),
           h('div', {className: 'dpr-form-grid'},
@@ -1021,8 +1368,8 @@ window.__ModuleLoader__.load({
               h('span', {className: 'dpr-hint'}, '每行一个参数，保留空格，不需要额外加引号。')),
             h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '环境变量'),
               h('textarea', {className: 'dpr-textarea', value: e.envText, onChange: update('envText'), placeholder: '每行一个 KEY=VALUE，例如：\nSPRING_PROFILES_ACTIVE=dev'}),
-              h('span', {className: 'dpr-hint'}, '值会随配置保存在本机，不会显示在命令预览中。'))),
-          h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '命令预览（隐藏自定义参数值）'),
+              h('span', {className: 'dpr-hint'}, '值会随配置保存在本机，不会显示在命令预览中。值中的换行写作 \\n，回车写作 \\r。'))),
+          h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '命令预览（敏感值已隐藏）'),
             h('code', {className: 'dpr-code'}, commandLine({command: e.command, args: e.argsText.split('\n').filter(arg => arg.trim())}))),
           hasIssues ? h('label', {className: 'dpr-check'},
             h('input', {type: 'checkbox', checked: !!e.clearIssues, onChange: event => setEditing(previous => ({...previous, clearIssues: event.target.checked}))}),

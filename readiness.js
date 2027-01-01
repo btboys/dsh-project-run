@@ -38,19 +38,28 @@ function endpoint(check) {
   return {host, port, key: `${host}:${port}`};
 }
 
-function assertPortFree({host, port}) {
+function portBusy({host, port}) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({host, port});
-    socket.once('connect', () => {
+    let settled = false;
+    socket.once('connect', () => { settled = true; socket.destroy(); resolve(true); });
+    socket.setTimeout(1000, () => {
+      if (settled) return;
+      settled = true;
       socket.destroy();
-      reject(new Error(`端口 ${port} 已被占用，未启动新进程。`));
+      reject(new Error(`无法检测端口 ${port}：检测超时`));
     });
-    socket.setTimeout(1000, () => socket.destroy(new Error('检测超时')));
     socket.once('error', error => {
-      if (error.code === 'ECONNREFUSED') resolve();
+      if (settled) return;
+      settled = true;
+      if (error.code === 'ECONNREFUSED') resolve(false);
       else reject(new Error(`无法检测端口 ${port}：${error.message}`));
     });
   });
+}
+
+async function assertPortFree(target) {
+  if (await portBusy(target)) throw new Error(`端口 ${target.port} 已被占用，未启动新进程。`);
 }
 
 function monitorReadiness(run, check) {
@@ -101,4 +110,4 @@ function monitorReadiness(run, check) {
   probe();
 }
 
-module.exports = {normalizeReadiness, endpoint, assertPortFree, monitorReadiness};
+module.exports = {normalizeReadiness, endpoint, portBusy, assertPortFree, monitorReadiness};

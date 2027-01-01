@@ -17,8 +17,14 @@ function summary(job, runs) {
   const members = [];
   let status = job.status;
   for (const [id, member] of job.states) {
-    const current = runs && status !== 'stopped' && status !== 'stopping'
-      ? memberState(member, runs[id]) : member;
+    let current = member;
+    if (runs && status === 'stopped' && !member.owned && member.runId) {
+      const run = runs[id];
+      current = run?.runId === member.runId && run.status === 'running'
+        ? memberState(member, run) : {...member, status: 'stopped', error: null};
+    } else if (runs && status !== 'stopped' && status !== 'stopping') {
+      current = memberState(member, runs[id]);
+    }
     if (current.status === 'failed' && status === 'running') status = 'failed';
     members.push([id, {status: current.status, error: current.error, owned: current.owned}]);
   }
@@ -112,7 +118,7 @@ function createCompounds(runner) {
         if (run?.runId === state.runId && ['running', 'stopping'].includes(run.status)) {
           throw new Error('服务未能停止。');
         }
-        state.owned = false;
+        Object.assign(state, {owned: false, status: 'stopped', runId: null, error: null});
       } catch (error) {
         failed = true;
         state.status = 'failed';
@@ -120,7 +126,10 @@ function createCompounds(runner) {
       }
     }
     for (const state of job.states.values()) {
-      if (!state.owned) Object.assign(state, {status: 'stopped', runId: null, error: null});
+      if (state.owned) continue;
+      // Reused instances keep their runId; summary reports whether they are still running.
+      if (state.runId) Object.assign(state, {status: 'running', error: null});
+      else Object.assign(state, {status: 'stopped', runId: null, error: null});
     }
     job.status = failed ? 'failed' : 'stopped';
     if (restartWith && !disposed && !failed) begin(job.root, restartWith);

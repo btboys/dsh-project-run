@@ -3,6 +3,20 @@
 const NEEDS_ID = ['remove', 'start', 'stop', 'restart', 'log',
   'removeCompound', 'startCompound', 'stopCompound', 'restartCompound'];
 const ACTIONS = ['list', 'scan', 'save', 'saveCompound', ...NEEDS_ID];
+// Only fixed domain messages may reach the model; OS and path errors stay local.
+const PUBLIC_ERRORS = [
+  /^找不到该启动配置。$/, /^配置正在运行，请先停止再删除。$/, /^该配置已在运行，不能重复启动。$/,
+  /^启动命令为空，请先补全配置。$/, /^配置仍有未解决的识别问题，请先编辑确认。$/,
+  /^启动命令不能指向项目外部。$/, /^原进程停止超时，未启动新进程。$/, /^启动文件不可用，未停止原进程。$/,
+  /^请先从组合「.+」移除此配置。$/, /^端口 \d+ 已被(?:占用，未启动新进程|其他运行配置占用)。$/,
+  /^找不到该启动组合。$/, /^请先停止组合再编辑或删除。$/, /^请先停止组合或使用重启。$/,
+  /^组合正在停止。$/, /^服务未能停止。$/, /^插件正在卸载(?:，无法(?:操作配置|启动配置))?。$/,
+  /^请填写组合名称（最多 200 字符）。$/, /^组合需要 1 至 128 个成员。$/, /^找不到组合成员对应的启动配置。$/,
+  /^组合成员重复：.*$/, /^成员 .+ 的依赖无效或重复。$/, /^依赖项必须是本组合成员。$/, /^组合存在循环依赖：.*$/,
+  /^就绪超时应为 1–3600000 毫秒的整数。$/, /^就绪端口应为 1–65535 的整数。$/,
+  /^就绪地址必须是无凭证的本机 HTTP 地址（localhost、127\.0\.0\.1 或 \[::1\]）。$/,
+  /^就绪日志关键字不能为空或超过 1024 个字符。$/, /^无效的就绪检测方式。$/,
+];
 
 // Arguments and arbitrary import metadata may contain credentials, even without a recognizable key.
 function summary({id, name, kind, cwd, env, args, issues, saved, requiresSelection, readiness}) {
@@ -146,7 +160,7 @@ function createProjectRunTool(ctx, app) {
         return toolResult(await app.dispatch(root, request, redactLog));
       } catch (error) {
         const message = error.message || '';
-        if (/^(找不到该启动配置|配置正在运行，请先停止再删除|该配置已在运行，不能重复启动|启动命令为空，请先补全配置|配置仍有未解决的识别问题，请先编辑确认)。$/.test(message)) {
+        if (PUBLIC_ERRORS.some(pattern => pattern.test(message))) {
           throw new Error(message);
         }
         throw new Error('运行配置操作失败，请在本地面板检查配置和工作目录。');
