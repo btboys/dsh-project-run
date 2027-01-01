@@ -7,7 +7,8 @@ window.__ModuleLoader__.load({
     const API = '/api/dsh-project-run';
 
     const KIND = {frontend: '前端脚本', spring: 'Spring Boot', idea: 'IDEA 导入', command: '命令'};
-    const STATUS = {idle: '未运行', running: '运行中', stopping: '停止中', stopped: '已停止', exited: '已结束', failed: '失败'};
+    const STATUS = {idle: '未运行', running: '运行中', stopping: '停止中', stopped: '已停止', exited: '已结束', failed: '失败',
+      starting: '启动中', ready: '已就绪', waiting: '等待依赖', skipped: '已跳过', unready: '未就绪 · 进程运行中'};
     const EVIDENCE = {
       'build descriptor': '构建文件的主类声明',
       source: '生产源码的可执行 main 入口',
@@ -53,9 +54,12 @@ window.__ModuleLoader__.load({
 .dpr-side-empty{padding:12px 6px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
 .dpr-status{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .dpr-dot{width:6px;height:6px;border-radius:50%;display:inline-block;background:var(--dsw-alias-state-idle-primary);flex:none}
-.dpr-status-running .dpr-dot{background:var(--dsw-alias-state-success-primary)}
-.dpr-status-failed .dpr-dot{background:var(--dsw-alias-state-error-primary)}
-.dpr-status-stopping .dpr-dot,.dpr-status-exited .dpr-dot{background:var(--dsw-alias-state-warn-primary)}
+.dpr-status-running .dpr-dot,.dpr-status-ready .dpr-dot{background:var(--dsw-alias-state-success-primary)}
+.dpr-status-failed .dpr-dot,.dpr-status-unready .dpr-dot{background:var(--dsw-alias-state-error-primary)}
+.dpr-status-stopping .dpr-dot,.dpr-status-exited .dpr-dot,.dpr-status-starting .dpr-dot,.dpr-status-waiting .dpr-dot{background:var(--dsw-alias-state-warn-primary)}
+.dpr-progress{width:100%;height:6px;accent-color:var(--dsw-alias-brand-primary)}
+.dpr-member{overflow-wrap:anywhere;flex:none}
+.dpr-member .dpr-check{align-items:center}
 .dpr-kind{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dpr-content{flex:1;min-width:0;min-height:0;overflow:hidden;padding:18px 20px;display:flex;flex-direction:column;gap:14px}
 .dpr-content-scroll{overflow:auto}
@@ -199,7 +203,8 @@ window.__ModuleLoader__.load({
   .dpr-backdrop{padding:8px}
   .dpr-dialog{height:calc(100vh - 16px);width:100%;border-radius:12px}
   .dpr-head{padding:12px 14px}
-  .dpr-tabs{padding:0 12px}
+  .dpr-tabs{padding:0 8px;overflow-x:auto}
+  .dpr-tab{padding:0 6px;white-space:nowrap}
   .dpr-main{flex-direction:column}
   .dpr-side{width:auto;max-height:170px;border-right:0;border-bottom:1px solid var(--dsw-alias-border-l1)}
   .dpr-content{padding:14px}
@@ -257,8 +262,8 @@ window.__ModuleLoader__.load({
         return safeArg(arg);
       });
       const executable = /\s|=|@/.test(command) ? '' : command;
-      const issues = !executable || config.issues?.length || kept.length !== args.length || Object.keys(config.env || {}).length
-        ? ['副本未复制环境变量、自定义参数和原识别信息。请补全并核对启动命令、模块路径及参数。'] : [];
+      const issues = !executable || config.issues?.length || kept.length !== args.length || Object.keys(config.env || {}).length || config.readiness
+        ? ['副本未复制环境变量、自定义参数、就绪检测和原识别信息。请补全并核对启动配置。'] : [];
       return {name: `${name}（副本）`, group, cwd, kind, command: executable, args: kept, env: {}, issues};
     }
 
@@ -532,6 +537,39 @@ window.__ModuleLoader__.load({
       try { window.localStorage.setItem(key, JSON.stringify(value)); } catch {}
     }
 
+    function serviceStatus(run) {
+      if (run.status !== 'running' || !run.readiness) return run.status;
+      return run.readiness === 'failed' ? 'unready' : run.readiness;
+    }
+
+    const PROBES = {
+      tcp: {key: 'port', label: 'TCP 端口', placeholder: '8080', hint: '连接本机 127.0.0.1 的指定端口。'},
+      http: {key: 'url', label: 'HTTP 地址', placeholder: 'http://127.0.0.1:8080/health', hint: '仅限本机 http:// 地址，GET 返回 2xx 即就绪。'},
+      log: {key: 'keyword', label: '日志关键字', placeholder: 'Started Application', hint: '按原文匹配启动日志，不使用正则表达式。'},
+    };
+
+    function ReadinessFields({value, onChange}) {
+      const probe = PROBES[value?.type];
+      return h('div', {className: 'dpr-form-grid'},
+        h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '就绪检测'),
+          h('select', {className: 'dpr-input', value: value?.type || '', onChange: event => {
+            const type = event.target.value;
+            onChange(type ? {type, timeoutMs: value?.timeoutMs || 30000} : null);
+          }}, h('option', {value: ''}, '不检测'), Object.entries(PROBES).map(([type, field]) =>
+            h('option', {key: type, value: type}, field.label))),
+          h('span', {className: 'dpr-hint'}, probe?.hint || '组合启动时只等待此进程启动，不验证服务可用性。')),
+        probe && h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '超时（毫秒）'),
+          h('input', {className: 'dpr-input', type: 'number', min: 1, max: 3600000, required: true, value: value.timeoutMs ?? 30000,
+            onChange: event => onChange({...value, timeoutMs: event.target.value ? Number(event.target.value) : ''})})),
+        probe && h('label', {className: 'dpr-field', style: {gridColumn: '1 / -1'}}, h('span', {className: 'dpr-label'}, probe.label),
+          h('input', {className: 'dpr-input', key: probe.key, placeholder: probe.placeholder, required: true,
+            ...(probe.key === 'port' ? {type: 'number', min: 1, max: 65535} : probe.key === 'url' ? {type: 'url'} : {maxLength: 1024}),
+            value: value[probe.key] ?? '', onChange: event => {
+              const text = event.target.value;
+              onChange({...value, [probe.key]: probe.key === 'port' && text ? Number(text) : text});
+            }})));
+    }
+
     function Status({status}) {
       return h('span', {className: `dpr-status dpr-status-${status || 'idle'}`},
         h('i', {className: 'dpr-dot'}), STATUS[status] || status || STATUS.idle);
@@ -629,9 +667,80 @@ window.__ModuleLoader__.load({
       }};
     }
 
+    function CompoundEditor({draft, setDraft, configs, nameOf, busy, save}) {
+      const {members} = draft;
+      const selected = new Map(members.map(member => [member.id, member]));
+      const update = next => setDraft({...draft, members: next});
+      const toggle = id => update(selected.has(id)
+        ? members.filter(m => m.id !== id).map(m => ({...m, dependsOn: m.dependsOn.filter(dep => dep !== id)}))
+        : [...members, {id, dependsOn: []}]);
+      const toggleDependency = (id, dep) => update(members.map(m => m.id !== id ? m : {...m,
+        dependsOn: m.dependsOn.includes(dep) ? m.dependsOn.filter(key => key !== dep) : [...m.dependsOn, dep]}));
+      return h('form', {className: 'dpr-editor', onSubmit: event => { event.preventDefault(); save(draft); }},
+        h('div', {className: 'dpr-editor-head'}, h('h3', null, draft.id ? '编辑启动组合' : '新建启动组合'),
+          h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: busy, onClick: () => setDraft(null)}, '取消')),
+        h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '组合名称'),
+          h('input', {className: 'dpr-input', required: true, maxLength: 200, autoFocus: true, placeholder: '例如：本地全栈环境',
+            value: draft.name, onChange: event => setDraft({...draft, name: event.target.value})})),
+        h('div', {className: 'dpr-small dpr-muted'}, '勾选要启动的服务。无依赖的服务并行启动；有依赖时等待上游就绪，未设置检测则只等待进程启动。'),
+        grouped(configs, config => {
+          const {id} = config;
+          const member = selected.get(id);
+          return h('div', {className: 'dpr-candidate dpr-member', key: id},
+            h('label', {className: 'dpr-check'}, h('input', {type: 'checkbox', checked: !!member, onChange: () => toggle(id)}),
+              h('strong', null, nameOf(id)), h('span', {className: 'dpr-muted'}, PROBES[config.readiness?.type]?.label || '不检测')),
+            member && members.length > 1 && h('div', {className: 'dpr-detail-actions', role: 'group', 'aria-label': `${nameOf(id)} 的依赖`},
+              h('span', {className: 'dpr-label'}, '依赖'), members.filter(item => item.id !== id).map(({id: dep}) =>
+                h('label', {className: 'dpr-check', key: dep}, h('input', {type: 'checkbox', checked: member.dependsOn.includes(dep),
+                  onChange: () => toggleDependency(id, dep)}), nameOf(dep)))));
+        }),
+        h('div', {className: 'dpr-form-actions'}, h('span', {className: 'dpr-label'}, `已选 ${members.length} 个服务`),
+          h('button', {className: 'dpr-btn dpr-btn-primary', type: 'submit', disabled: busy || !draft.name.trim() || !members.length}, '保存组合')));
+    }
+
+    function CompoundDetails({compound, run, nameOf, busy, act, edit, viewLog, confirm, setConfirm}) {
+      const {id, members} = compound;
+      const status = run?.status || 'idle';
+      const active = !['idle', 'stopped'].includes(status);
+      const done = members.filter(m => ['ready', 'running'].includes(run?.members[m.id]?.status)).length;
+      const button = (label, disabled, onClick, style = '') => h('button', {type: 'button',
+        className: 'dpr-btn ' + style, disabled: busy || disabled, onClick}, label);
+      return h(React.Fragment, null,
+        h('div', {className: 'dpr-detail-head'},
+          h('div', null, h('h3', {className: 'dpr-detail-name'}, compound.name),
+            h('div', {className: 'dpr-detail-sub'}, h(Status, {status}), `已启动 ${done}/${members.length}`)),
+          h('div', {className: 'dpr-detail-actions'},
+            button('启动', active, () => act('startCompound', id), 'dpr-btn-primary'),
+            button('停止', !active || status === 'stopping', () => act('stopCompound', id)),
+            button('重启', status === 'stopping' || status === 'starting', () => act('restartCompound', id)),
+            button('编辑', active, () => edit(compound)),
+            button('删除', active, () => setConfirm(id), 'dpr-btn-danger'))),
+        confirm === id && !active && h('div', {className: 'dpr-confirm', role: 'alertdialog'},
+          h('span', null, '仅删除组合，保留各项启动配置。'), h('div', {className: 'dpr-confirm-actions'},
+            button('取消', false, () => setConfirm(null)), button('确认删除', false, () => act('removeCompound', id), 'dpr-btn-danger'))),
+        status === 'starting' && h('progress', {className: 'dpr-progress', 'aria-label': '组合启动进度', value: done, max: members.length}),
+        h('span', {className: 'dpr-small dpr-muted'}, '停止或重启组合不会停止此前独立启动的服务。',
+          status === 'failed' && '部分服务可能仍在运行，请先停止组合再编辑，或直接重启。'),
+        members.map(member => {
+          const state = run?.members[member.id];
+          const reused = !state?.owned && ['running', 'ready'].includes(state?.status);
+          return h('div', {className: 'dpr-candidate dpr-member', key: member.id},
+            h('div', {className: 'dpr-candidate-head'}, h('strong', {className: 'dpr-candidate-name'}, nameOf(member.id)),
+              h('div', {className: 'dpr-detail-actions dpr-small'}, reused && h('span', {className: 'dpr-badge'}, '复用'),
+                h(Status, {status: state?.status}), button('查看日志', false, () => viewLog(member.id), 'dpr-btn-small'))),
+            h('span', {className: 'dpr-hint'}, member.dependsOn.length ? `依赖：${member.dependsOn.map(nameOf).join('、')}` : '无依赖'),
+            state?.error && h('div', {className: 'dpr-small dpr-hl-error'}, state.error));
+        }));
+    }
+
     function ProjectRunPanel({sessionId, onClose, initialSelectedId, onSelect, onRun}) {
       const [configs, setConfigs] = useState([]);
       const [runs, setRuns] = useState({});
+      const [compounds, setCompounds] = useState([]);
+      const [compoundRuns, setCompoundRuns] = useState({});
+      const [compoundId, setCompoundId] = useState(null);
+      const [draft, setDraft] = useState(null);
+      const [confirmCompound, setConfirmCompound] = useState(null);
       const [candidates, setCandidates] = useState([]);
       const [warnings, setWarnings] = useState([]);
       const [selectedId, setSelectedId] = useState(initialSelectedId || null);
@@ -668,6 +777,8 @@ window.__ModuleLoader__.load({
         const nextConfigs = data.configs || [];
         setConfigs(nextConfigs);
         setRuns(data.runs || {});
+        setCompounds(data.compounds || []);
+        setCompoundRuns(data.compoundRuns || {});
         setSelectedId(previous => {
           const next = previous && nextConfigs.some(config => config.id === previous)
             ? previous : (nextConfigs[0] ? nextConfigs[0].id : null);
@@ -739,6 +850,8 @@ window.__ModuleLoader__.load({
         setNotice('');
         try {
           await rpc(sessionId, op, {id});
+          if (op === 'removeCompound') setConfirmCompound(null);
+          if (op.endsWith('Compound')) await refresh();
           if (op === 'start' || op === 'restart') setOutput(null);
           if (op === 'start' || op === 'restart') onRunRef.current?.(id);
           if (successMessage) setNotice(successMessage);
@@ -831,6 +944,7 @@ window.__ModuleLoader__.load({
           }
           const config = {...(editing.original || {}),
             group: editing.group || '',
+            readiness: editing.readiness || null,
             id: editing.id, kind: editing.kind || editing.original?.kind || 'command',
             name: String(editing.name || '').trim(), cwd: String(editing.cwd || '.').trim() || '.',
             command: String(editing.command || ''), args, env};
@@ -900,6 +1014,7 @@ window.__ModuleLoader__.load({
             h('label', {key: field.label, className: 'dpr-field'}, h('span', {className: 'dpr-label'}, field.label),
               h('input', {className: 'dpr-input', value: field.value, onChange: update(field.key, field.change)})))),
           spring?.warning && h('span', {className: 'dpr-hint'}, spring.warning),
+          h(ReadinessFields, {value: e.readiness, onChange: readiness => setEditing(previous => ({...previous, readiness}))}),
           h('div', {className: 'dpr-form-grid'},
             h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '参数'),
               h('textarea', {className: 'dpr-textarea', value: e.argsText, onChange: update('argsText'), placeholder: '每行一个参数，例如：\n--server.port=8080\n--spring.profiles.active=dev'}),
@@ -942,17 +1057,19 @@ window.__ModuleLoader__.load({
               h('h3', {className: 'dpr-detail-name'}, config.name),
               h('div', {className: 'dpr-detail-sub'},
                 h('span', {className: 'dpr-badge'}, KIND[config.kind] || config.kind || '命令'),
-                h(Status, {status: currentRun.status}))),
+                h(Status, {status: serviceStatus(currentRun)}),
+                config.readiness && h('span', {className: 'dpr-badge'}, PROBES[config.readiness.type]?.label,
+                  config.readiness.port ? ` :${config.readiness.port}` : '', ` · ${config.readiness.timeoutMs} ms`))),
             h('div', {className: 'dpr-detail-actions'},
               h('button', {type: 'button', className: 'dpr-btn dpr-btn-primary', disabled: runDisabled,
                 title: !hasCommand ? '请先补全启动命令' : !canRun ? '请先编辑并处理识别问题' : '启动配置',
-                onClick: () => act('start', config.id, '服务已启动。')},
+                onClick: () => act('start', config.id, '已请求启动进程。')},
                 busy === `start:${config.id}` ? '启动中…' : '运行'),
               h('button', {type: 'button', className: 'dpr-btn', disabled: !active || busy !== '' || currentRun.status === 'stopping',
                 onClick: () => act('stop', config.id, '已请求停止，进程树已终止。')},
                 busy === `stop:${config.id}` ? '停止中…' : '停止'),
               h('button', {type: 'button', className: 'dpr-btn', disabled: runDisabled && !active || busy !== '' || !canRun || !hasCommand,
-                onClick: () => act('restart', config.id, '服务已重启。')},
+                onClick: () => act('restart', config.id, '已请求重启进程。')},
                 busy === `restart:${config.id}` ? '重启中…' : '重启'),
               h('button', {type: 'button', className: 'dpr-btn', disabled: busy !== '' || active,
                 onClick: () => openEdit(config)}, '编辑'),
@@ -966,6 +1083,8 @@ window.__ModuleLoader__.load({
               h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', onClick: () => setConfirmDelete(null)}, '取消'),
               h('button', {type: 'button', className: 'dpr-btn dpr-btn-small dpr-btn-danger', disabled: busy === `remove:${config.id}`, onClick: () => removeSelected(config.id)}, '确认删除'))) : null,
           h('div', {className: 'dpr-content-body', tabIndex: 0, role: 'region', 'aria-label': '配置详情'},
+          currentRun.error && h('div', {className: 'dpr-banner dpr-banner-error', role: 'alert'}, currentRun.error),
+          serviceStatus(currentRun) === 'starting' && h('progress', {className: 'dpr-progress', 'aria-label': '等待服务就绪'}),
           h(Issues, {issues: config.issues, error: true}),
           config.notes && config.notes.length ? h('div', {className: 'dpr-notes'}, config.notes.map((message, index) => h('div', {key: index}, message))) : null,
           h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动命令'),
@@ -980,12 +1099,57 @@ window.__ModuleLoader__.load({
             h('div', {className: 'dpr-log-head'},
               h('span', null, '运行输出'),
               h('span', {className: 'dpr-log-status'},
-                h(Status, {status: currentRun.status}),
+                h(Status, {status: serviceStatus(currentRun)}),
                 currentRun.pid ? `PID ${currentRun.pid}` : '',
                 currentRun.exitCode != null ? `退出码 ${currentRun.exitCode}` : '',
                 currentRun.endedAt ? fmtTime(currentRun.endedAt) : '')),
             h('pre', {className: 'dpr-log' + (log.text ? '' : ' dpr-log-empty'), ref: logRef, tabIndex: 0, role: 'log', 'aria-label': '运行输出'},
               log.text ? logNodes : (currentRun.status === 'running' ? '正在启动，等待输出…' : '点击「运行」后在这里查看实时输出。'))));
+      };
+
+      const saveCompound = async compound => {
+        if (!sessionId || busy) return;
+        setBusy('saveCompound');
+        setError('');
+        try {
+          const saved = await rpc(sessionId, 'saveCompound', {compound});
+          setCompoundId(saved.compound.id);
+          setDraft(null);
+          await refresh();
+          setNotice('组合已保存。');
+        } catch (e) { setError(e.message); }
+        finally { polling.current?.wake(); setBusy(''); }
+      };
+
+      const renderCompounds = () => {
+        const selected = compounds.find(item => item.id === compoundId) || compounds[0];
+        const names = new Map(), used = new Set(), duplicates = new Set();
+        for (const {name, id} of configs) {
+          names.set(id, name);
+          if (used.has(name)) duplicates.add(name);
+          used.add(name);
+        }
+        const nameOf = id => duplicates.has(names.get(id)) ? `${names.get(id)} (${id})` : names.get(id) || id;
+        const edit = value => { setDraft(value); setError(''); setNotice(''); setConfirmCompound(null); };
+        const add = () => edit({name: '', members: []});
+        const viewLog = id => { setSelectedId(id); setEditing(null); setConfirmDelete(null); setTab('configs'); };
+        return h(React.Fragment, null,
+          h('aside', {className: 'dpr-side'},
+            h('div', {className: 'dpr-side-head'}, h('span', {className: 'dpr-side-title'}, '已保存组合'),
+              h('button', {className: 'dpr-btn dpr-btn-small', disabled: !configs.length || !!busy, onClick: add}, '+ 新建')),
+            h('div', {className: 'dpr-config-list'}, compounds.map(({id, name, members}) =>
+              h('button', {key: id, className: 'dpr-config-item' + (!draft && selected.id === id ? ' dpr-active' : ''),
+                'aria-current': !draft && selected.id === id, disabled: !!busy, onClick: () => { edit(null); setCompoundId(id); }},
+                h('span', {className: 'dpr-config-name'}, name), h('span', {className: 'dpr-config-meta'},
+                  h(Status, {status: compoundRuns[id]?.status}), `${members.length} 个服务`))))),
+          h('section', {className: 'dpr-content dpr-content-scroll'}, draft
+            ? h(CompoundEditor, {draft, setDraft: edit, configs, nameOf, busy: !!busy, save: saveCompound})
+            : selected ? h(CompoundDetails, {compound: selected, run: compoundRuns[selected.id], nameOf, busy: !!busy,
+              act, edit, viewLog, confirm: confirmCompound, setConfirm: setConfirmCompound})
+            : h('div', {className: 'dpr-empty'}, h('strong', null, '还没有启动组合'),
+              h('span', null, '组合可以并行或按依赖启动多个服务，不改变现有分组。'),
+              h('button', {className: 'dpr-btn dpr-btn-primary', disabled: !!busy || !sessionId, onClick: configs.length ? add : openNew},
+                configs.length ? '新建组合' : '先新建项目配置'))));
       };
 
       const renderImport = () => h('div', {className: 'dpr-import'},
@@ -1014,9 +1178,11 @@ window.__ModuleLoader__.load({
           h('div', {className: 'dpr-tabs', role: 'tablist'},
             h('button', {type: 'button', role: 'tab', 'aria-selected': tab === 'configs', className: 'dpr-tab' + (tab === 'configs' ? ' dpr-tab-active' : ''),
               onClick: () => setTab('configs')}, `项目配置 ${configs.length}`),
+            h('button', {type: 'button', role: 'tab', 'aria-selected': tab === 'compounds', className: 'dpr-tab' + (tab === 'compounds' ? ' dpr-tab-active' : ''),
+              onClick: () => setTab('compounds')}, `启动组合 ${compounds.length}`),
             h('button', {type: 'button', role: 'tab', 'aria-selected': tab === 'import', className: 'dpr-tab' + (tab === 'import' ? ' dpr-tab-active' : ''),
               onClick: () => setTab('import')}, `扫描与导入${candidates.length ? ` ${candidates.length}` : ''}`)),
-          h('div', {className: 'dpr-main'},
+          tab === 'compounds' ? h('div', {className: 'dpr-main'}, renderCompounds()) : h('div', {className: 'dpr-main'},
             h('aside', {className: 'dpr-side'},
               h('div', {className: 'dpr-side-head'},
                 h('span', {className: 'dpr-side-title'}, '已保存配置'),
@@ -1030,7 +1196,7 @@ window.__ModuleLoader__.load({
                       onClick: () => { setSelectedId(config.id); setTab('configs'); setEditing(null); setConfirmDelete(null); }},
                       h('span', {className: 'dpr-config-name'}, config.name),
                       h('span', {className: 'dpr-config-meta'},
-                        h(Status, {status: itemRun.status}),
+                        h(Status, {status: serviceStatus(itemRun)}),
                         h('span', {className: 'dpr-kind'}, KIND[config.kind] || config.kind || '命令')),
                       config.issues && config.issues.length ? h('span', {className: 'dpr-config-warn'}, `${config.issues.length} 个待处理问题`) : null);
                   }))),
@@ -1227,7 +1393,7 @@ window.__ModuleLoader__.load({
         },
         h(ConfigIcon, {kind: config.kind}),
         h('span', {className: 'dpr-menu-name', title: config.name}, config.name),
-        active ? h('span', {className: 'dpr-menu-status'}, run.status === 'stopping' ? '停止中' : '运行中') : null,
+        active ? h('span', {className: 'dpr-small'}, h(Status, {status: serviceStatus(run)})) : null,
         hasIssues && !active ? h('span', {className: 'dpr-menu-warn', title: config.issues.join('\n')}, `${config.issues.length} 个问题`) : null,
         h('span', {className: 'dpr-menu-row-actions'},
           h('button', {type: 'button', className: 'dpr-icon-action ' + (active ? 'dpr-icon-stop' : 'dpr-icon-run'),
@@ -1261,7 +1427,7 @@ window.__ModuleLoader__.load({
               h('button', {type: 'button', className: 'dpr-menu-action', onClick: () => openPanel(selectedId)}, '编辑配置…')))) : null;
 
       const panelNode = panelOpen ? h(ProjectRunPanel, {
-        sessionId, initialSelectedId: panelSelected,
+        key: sessionId, sessionId, initialSelectedId: panelSelected,
         onClose: () => setPanelOpen(false),
         onSelect: handlePanelSelect,
         onRun: rememberRecent,

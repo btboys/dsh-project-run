@@ -5,6 +5,7 @@ const path = require('node:path');
 const {spawn} = require('node:child_process');
 const {createHash, randomUUID} = require('node:crypto');
 const {StringDecoder} = require('node:string_decoder');
+const {normalizeReadiness, endpoint, assertPortFree, monitorReadiness} = require('./readiness');
 
 const MAX_LOG = 128 * 1024;
 const MAX_ARGS = 1000;
@@ -94,6 +95,8 @@ function normalizeConfig(rootReal, input, cwd) {
     return arg;
   });
   config.env = normalizeEnv(config.env);
+  if (config.readiness != null) config.readiness = normalizeReadiness(config.readiness);
+  else delete config.readiness;
   config.issues = normalizeIssues(config);
   if (config.kind !== undefined) assertString(config.kind, '配置类型', 32);
   config.cwd = cwd;
@@ -130,6 +133,7 @@ function matchExisting(candidate, configs) {
 function createRunner(storageDir, options = {}) {
   const graceMs = Number.isFinite(options.graceMs) ? Math.max(10, options.graceMs) : 1500;
   const runs = new Map();
+  const reserved = new Set();
   const queues = new Map();
   let disposed;
 
@@ -193,6 +197,8 @@ function createRunner(storageDir, options = {}) {
   function summary(run) {
     return {
       id: run.id,
+      runId: run.runId ?? null,
+      readiness: run.readiness ?? null,
       status: run.status,
       pid: run.pid ?? null,
       exitCode: run.exitCode ?? null,
@@ -216,7 +222,8 @@ function createRunner(storageDir, options = {}) {
     return run;
   }
 
-  function append(run, chunk) {
+  function append(run, chunk, stream) {
+    run.checkLog?.(chunk, stream);
     run.cursor += chunk.length;
     run.text += chunk;
     if (run.text.length > MAX_LOG) {
@@ -263,7 +270,13 @@ function createRunner(storageDir, options = {}) {
       if (!inside(rootReal, resolved)) throw new Error('启动命令不能指向项目外部。');
       command = resolved;
     }
-    return {cwdAbs, command};
+    const check = normalizeReadiness(config.readiness);
+    return {cwdAbs, command, check, target: endpoint(check)};
+  }
+
+  async function checkPort(target) {
+    if (reserved.has(target.key)) throw new Error(`端口 ${target.port} 已被其他运行配置占用。`);
+    await assertPortFree(target);
   }
 
   async function startInternal(rootReal, config) {
@@ -271,16 +284,22 @@ function createRunner(storageDir, options = {}) {
     if (current && (current.status === 'running' || current.status === 'stopping')) {
       throw new Error('该配置已在运行，不能重复启动。');
     }
-    const {cwdAbs, command} = await prepareStart(rootReal, config);
+    const {cwdAbs, command, check, target} = await prepareStart(rootReal, config);
+    if (target) await checkPort(target);
     if (disposed) throw new Error('插件正在卸载，无法启动配置。');
     const args = Array.isArray(config.args) ? config.args : [];
     const env = {...process.env, ...(config.env || {})};
     const run = {id: config.id, root: rootReal, status: 'running', text: '', child: null, pid: null,
-      runId: randomUUID(), cursor: 0,
+      runId: randomUUID(), cursor: 0, readiness: check ? 'starting' : null, target,
       exitCode: null, signal: null, startedAt: Date.now(), endedAt: null, error: null,
       stopRequested: false, truncated: false, killTimer: null,
       launchEnv: config.env, launchArgs: args};
     const key = `${rootReal}\0${config.id}`;
+    // Another project can start while we await the OS port check.
+    if (target) {
+      if (reserved.has(target.key)) throw new Error(`端口 ${target.port} 已被其他运行配置占用。`);
+      reserved.add(target.key);
+    }
     runs.set(key, run);
     let resolveDone;
     run.done = new Promise(resolve => { resolveDone = resolve; });
@@ -288,6 +307,8 @@ function createRunner(storageDir, options = {}) {
       run.child = spawn(command, args, {cwd: cwdAbs, env, shell: false, windowsHide: true,
         detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe']});
     } catch (error) {
+      if (target) reserved.delete(target.key);
+      if (check) run.readiness = 'failed';
       run.status = 'failed';
       run.error = error.message;
       run.endedAt = Date.now();
@@ -295,19 +316,30 @@ function createRunner(storageDir, options = {}) {
       return summary(run);
     }
     run.pid = run.child.pid ?? null;
+    if (check) monitorReadiness(run, check);
     const stdout = new StringDecoder('utf8'), stderr = new StringDecoder('utf8');
-    run.child.stdout.on('data', chunk => append(run, stdout.write(chunk)));
-    run.child.stderr.on('data', chunk => append(run, stderr.write(chunk)));
+    run.child.stdout.on('data', chunk => append(run, stdout.write(chunk), 'stdout'));
+    run.child.stderr.on('data', chunk => append(run, stderr.write(chunk), 'stderr'));
     let settled = false;
     const finish = (code, signal, error) => {
       if (settled) return;
       settled = true;
+      if (target) reserved.delete(target.key);
+      const earlyExit = run.readiness === 'starting';
+      run.cancelCheck?.();
+      if (check && !run.stopRequested) {
+        if (earlyExit || error) {
+          run.readiness = 'failed';
+          run.error = '进程在就绪前退出。';
+        } else if (run.readiness === 'ready') run.readiness = null;
+      }
       if (run.killTimer) clearTimeout(run.killTimer);
       append(run, stdout.end() + stderr.end());
       run.exitCode = code ?? null;
       run.signal = signal ?? null;
       if (error) { run.status = 'failed'; run.error = error.message; }
       else if (run.stopRequested) run.status = 'stopped';
+      else if (run.readiness === 'failed') run.status = 'failed';
       else if (code === 0) run.status = 'exited';
       else run.status = 'failed';
       // Give the leader a chance to forward SIGTERM, then force any remaining group members.
@@ -331,6 +363,8 @@ function createRunner(storageDir, options = {}) {
     if (!run || !['running', 'stopping'].includes(run.status)) return run ? summary(run) : {id, status: 'idle'};
     if (run.status === 'running') {
       run.status = 'stopping';
+      run.cancelCheck?.();
+      run.readiness = null;
       run.stopRequested = true;
       signalLeader(run, 'SIGTERM');
       run.killTimer = setTimeout(() => {
@@ -370,18 +404,28 @@ function createRunner(storageDir, options = {}) {
     const rootReal = await rootOf(root);
     const data = await load(rootReal);
     const configs = data.configs.map(clone);
-    const runList = {};
+    const runList = Object.create(null);
     for (const config of configs) {
       const run = runFor(rootReal, config.id);
-      runList[config.id] = run ? summary(run) : {id: config.id, status: 'idle', pid: null, exitCode: null,
-        signal: null, startedAt: null, endedAt: null, error: null, truncated: false};
+      runList[config.id] = summary(run || {id: config.id, status: 'idle'});
     }
     return {rootReal, data, configs, runList};
   }
 
   async function list(root) {
-    const {configs, runList} = await listRaw(root);
-    return {configs, runs: runList};
+    const {configs, runList, data} = await listRaw(root);
+    return {configs, runs: runList, compounds: data.compounds ?? []};
+  }
+
+  async function withCompounds(root, persist, fn) {
+    return exclusive(root, async real => {
+      const data = await load(real);
+      data.compounds ??= [];
+      if (!Array.isArray(data.compounds)) throw new Error('组合配置损坏。');
+      const result = await fn(real, data.compounds, data.configs);
+      if (persist) await write(real, data);
+      return result;
+    });
   }
 
   async function save(root, config, patchExisting = false) {
@@ -421,6 +465,8 @@ function createRunner(storageDir, options = {}) {
       const data = await load(rootReal);
       const index = data.configs.findIndex(existing => existing.id === id);
       if (index < 0) throw new Error('找不到该启动配置。');
+      const reference = data.compounds?.find(c => c.members.some(m => m.id === id));
+      if (reference) throw new Error(`请先从组合「${reference.name}」移除此配置。`);
       data.configs.splice(index, 1);
       await write(rootReal, data);
       runs.delete(`${rootReal}\0${id}`);
@@ -428,13 +474,26 @@ function createRunner(storageDir, options = {}) {
     });
   }
 
-  async function start(root, id) {
+  async function startIfIdle(root, id) {
     return exclusive(root, async rootReal => {
+      const current = runFor(rootReal, id);
+      if (current && ['running', 'stopping'].includes(current.status)) return {started: false, run: summary(current)};
       const data = await load(rootReal);
       const config = data.configs.find(existing => existing.id === id);
       if (!config) throw new Error('找不到该启动配置。');
-      return startInternal(rootReal, config);
+      return {started: true, run: await startInternal(rootReal, config)};
     });
+  }
+
+  async function start(root, id) {
+    const {started, run} = await startIfIdle(root, id);
+    if (!started) throw new Error('该配置已在运行，不能重复启动。');
+    return run;
+  }
+
+  async function stopOwned(root, id, runId) {
+    return exclusive(root, rootReal => runId && runFor(rootReal, id)?.runId === runId
+      ? stopInternal(rootReal, id) : null);
   }
 
   async function stop(root, id) {
@@ -446,8 +505,10 @@ function createRunner(storageDir, options = {}) {
       const data = await load(rootReal);
       const config = data.configs.find(existing => existing.id === id);
       if (!config) throw new Error('找不到该启动配置。');
-      if (runFor(rootReal, id)?.status === 'running') {
-        const {command} = await prepareStart(rootReal, config);
+      const current = runFor(rootReal, id);
+      if (current?.status === 'running') {
+        const {command, target} = await prepareStart(rootReal, config);
+        if (target && target.key !== current.target?.key) await checkPort(target);
         if (path.isAbsolute(command)) {
           const executable = await fs.stat(command).catch(() => null);
           if (!executable?.isFile()) throw new Error('启动文件不可用，未停止原进程。');
@@ -466,14 +527,13 @@ function createRunner(storageDir, options = {}) {
     const data = await load(rootReal);
     if (!data.configs.some(existing => existing.id === id)) throw new Error('找不到该启动配置。');
     const run = runFor(rootReal, id);
-    if (!run) return {id, text: '', status: 'idle', pid: null, exitCode: null, signal: null,
-      startedAt: null, endedAt: null, error: null, truncated: false, runId: null, cursor: 0, reset: true};
+    if (!run) return {...summary({id, status: 'idle'}), text: '', cursor: 0, reset: true};
     // Absolute UTF-16 offsets exclude the synthetic truncation marker.
     const offset = Number.isSafeInteger(cursor) ? run.text.length - (run.cursor - cursor) : -1;
     const reset = !!filterText || runId !== run.runId || offset < (run.truncated ? TRUNCATED.length : 0)
       || offset > run.text.length || /[\uDC00-\uDFFF]/.test(run.text[offset]);
     const text = filterText ? filterText(run.text, run.launchEnv, run.launchArgs) : run.text.slice(reset ? 0 : offset);
-    return {...summary(run), runId: run.runId, cursor: run.cursor, reset, text};
+    return {...summary(run), cursor: run.cursor, reset, text};
   }
 
   function dispose() {
@@ -489,7 +549,7 @@ function createRunner(storageDir, options = {}) {
     });
   }
 
-  return {list, save, saveNew, remove, start, stop, restart, log, dispose};
+  return {list, save, saveNew, remove, start, startIfIdle, stop, stopOwned, restart, log, dispose, withCompounds};
 }
 
 module.exports = {createRunner, normalizeConfig, normalizeCwd, matchExisting};

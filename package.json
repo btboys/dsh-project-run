@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-run",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Configure and run coding projects from DSH: Spring Boot discovery, IDEA import, and package scripts.",
   "license": "MIT",
   "author": "夏悸 <wmails@126.com>",
@@ -38,6 +38,9 @@
     "spring.js",
     "idea.js",
     "runner.js",
+    "readiness.js",
+    "compound.js",
+    "compound-config.js",
     "xml.js",
     "cordis.patch.yml",
     "locale/*.json",

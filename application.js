@@ -6,6 +6,8 @@ const {createRunner, matchExisting} = require('./runner');
 const {collectFiles, discoverFrontend} = require('./discovery');
 const {discoverSpring, springName} = require('./spring');
 const {discoverIdea} = require('./idea');
+const {createCompounds} = require('./compound');
+const {normalizeCompound} = require('./compound-config');
 
 function defaultNames(rootReal, config, duplicateSpring) {
   const meta = config.metadata || {};
@@ -29,6 +31,39 @@ function defaultNames(rootReal, config, duplicateSpring) {
 
 function createApplication(storageDir) {
   const runner = createRunner(storageDir);
+  const groups = createCompounds(runner);
+
+  async function list(root) {
+    const real = await fs.realpath(root);
+    const result = await runner.list(real);
+    return {...result, compoundRuns: groups.list(real, result.runs)};
+  }
+
+  function compoundOperation(root, op, id, input) {
+    const saving = op === 'saveCompound';
+    const persist = saving || op === 'removeCompound';
+    return runner.withCompounds(root, persist, (real, compounds, configs) => {
+      const index = compounds.findIndex(c => c.id === id);
+      if (index < 0 && (!saving || id !== undefined)) throw new Error('找不到该启动组合。');
+      const current = compounds[index];
+      if (op === 'stopCompound') return groups.stop(real, current);
+      if (op === 'startCompound') return groups.start(real, normalizeCompound(current, configs));
+      if (op === 'restartCompound') return groups.restart(real, normalizeCompound(current, configs));
+
+      const run = current && groups.list(real)[id];
+      if (run && run.status !== 'stopped') throw new Error('请先停止组合再编辑或删除。');
+      if (saving) {
+        const compound = normalizeCompound(input, configs);
+        if (current) compounds[index] = compound;
+        else compounds.push(compound);
+        if (current) groups.forget(real, id);
+        return {saved: true, compound};
+      }
+      compounds.splice(index, 1);
+      groups.forget(real, id);
+      return {removed: id};
+    });
+  }
 
   async function scan(root) {
     const realRoot = await fs.realpath(root);
@@ -62,11 +97,10 @@ function createApplication(storageDir) {
       try { await runner.save(realRoot, {...config, name: names.current}); }
       catch (error) { warnings.push(`无法更新配置名称 ${config.id}：${error.message}`); }
     }
-    const {configs, runs} = await runner.list(realRoot);
+    const snapshot = await list(realRoot);
     return {
-      configs,
-      runs,
-      candidates: candidates.map(candidate => ({...candidate, saved: matchExisting(candidate, configs)})),
+      ...snapshot,
+      candidates: candidates.map(candidate => ({...candidate, saved: matchExisting(candidate, snapshot.configs)})),
       warnings,
       added: merged.added
     };
@@ -82,7 +116,12 @@ function createApplication(storageDir) {
       return request.id;
     };
     switch (op) {
-      case 'list': return runner.list(root);
+      case 'list': return list(root);
+      case 'saveCompound': return compoundOperation(root, op, request.compound?.id, request.compound);
+      case 'removeCompound':
+      case 'startCompound':
+      case 'stopCompound':
+      case 'restartCompound': return compoundOperation(root, op, needId());
       case 'scan': return scan(root);
       case 'save': return runner.save(root, request.config, request.patchExisting === true);
       case 'remove': return runner.remove(root, needId());
@@ -94,7 +133,10 @@ function createApplication(storageDir) {
     }
   }
 
-  return {dispatch, scan, dispose: () => runner.dispose()};
+  return {dispatch, scan, dispose: async () => {
+    await groups.dispose();
+    await runner.dispose();
+  }};
 }
 
 module.exports = {createApplication, matchExisting};

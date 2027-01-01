@@ -1,11 +1,13 @@
 'use strict';
 
-const ACTIONS = ['list', 'scan', 'save', 'remove', 'start', 'stop', 'restart', 'log'];
-const NEEDS_ID = ['remove', 'start', 'stop', 'restart', 'log'];
+const NEEDS_ID = ['remove', 'start', 'stop', 'restart', 'log',
+  'removeCompound', 'startCompound', 'stopCompound', 'restartCompound'];
+const ACTIONS = ['list', 'scan', 'save', 'saveCompound', ...NEEDS_ID];
 
 // Arguments and arbitrary import metadata may contain credentials, even without a recognizable key.
-function summary({id, name, kind, cwd, env, args, issues, saved, requiresSelection}) {
+function summary({id, name, kind, cwd, env, args, issues, saved, requiresSelection, readiness}) {
   return {id, name, ...(kind && {kind}), cwd, envKeys: Object.keys(env || {}),
+    ...(readiness && {readinessType: readiness.type}),
     argCount: args?.length || 0, issueCount: issues?.length || 0,
     ...(saved !== undefined && {saved}), ...(requiresSelection && {requiresSelection})};
 }
@@ -26,15 +28,20 @@ function redactLog(text, env, args) {
   return text;
 }
 
+function runSummaries(runs) {
+  return Object.fromEntries(Object.entries(runs).map(([id, state]) => [id, toolResult(state)]));
+}
+
 function toolResult(result) {
+  if (result.members) return {id: result.id, status: result.status, members: runSummaries(result.members)};
   if (Object.hasOwn(result, 'error')) {
     const {error, ...state} = result;
     return {...state, hasError: Boolean(error)};
   }
   if (result.config) return {saved: result.saved, config: summary(result.config)};
   if (!result.configs) return result;
-  const runs = Object.fromEntries(Object.entries(result.runs).map(([id, state]) => [id, toolResult(state)]));
-  const output = {configs: result.configs.map(summary), runs};
+  const output = {configs: result.configs.map(summary), runs: runSummaries(result.runs),
+    compounds: result.compounds || [], compoundRuns: runSummaries(result.compoundRuns || {})};
   if (result.candidates) {
     output.candidates = result.candidates.map(summary);
     output.added = result.added;
@@ -47,7 +54,7 @@ function createProjectRunTool(ctx, app) {
   return {
     name: 'project_run',
     host: 'independent',
-    description: '配置并操作当前会话项目的运行项：查看、扫描、保存、删除运行配置，以及启动、停止、重启配置和查看日志。配置与进程按当前会话的项目根目录隔离。',
+    description: '管理当前会话项目的运行配置和多服务组合，按项目根目录隔离。启动和重启会执行本地命令。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -55,11 +62,11 @@ function createProjectRunTool(ctx, app) {
         action: {
           type: 'string',
           enum: ACTIONS,
-          description: 'list 查看配置与运行状态；scan 扫描项目入口并自动保存无歧义项（只读，不执行项目代码）；save 保存或更新 config；remove 删除配置（运行中需先停止）；start 后台启动配置；stop 终止该配置的进程树；restart 重启配置；log 读取最近 stdout/stderr 输出与退出状态。',
+          description: 'list 查看配置、组合和运行状态；scan 扫描并自动保存无歧义项，不执行项目代码；save/remove 保存或删除配置；start/stop/restart 后台启动、停止进程树或重启；log 查看单项日志；对应的 Compound 操作管理组合，停止组合保留独立启动的服务。',
         },
         id: {
           type: 'string',
-          description: '已保存配置的 ID；remove、start、stop、restart、log 必填。',
+          description: '删除、启停、重启、日志必填；Compound 操作传组合 ID，否则传配置 ID。',
         },
         config: {
           type: 'object',
@@ -74,6 +81,28 @@ function createProjectRunTool(ctx, app) {
             env: { type: 'object', additionalProperties: true },
             kind: { type: 'string' },
             issues: { type: 'array', items: { type: 'string' } },
+            readiness: {
+              type: ['object', 'null'], additionalProperties: false,
+              description: '本机就绪检测：tcp 配 port，http 配 http:// 地址 url（GET 返回 2xx），log 配 keyword。传 null 关闭。',
+              required: ['type'],
+              properties: {
+                type: {type: 'string', enum: ['tcp', 'http', 'log']},
+                port: {type: 'integer', minimum: 1, maximum: 65535},
+                url: {type: 'string'}, keyword: {type: 'string'},
+                timeoutMs: {type: 'integer', minimum: 1, maximum: 3600000, default: 30000},
+              },
+            },
+          },
+        },
+        compound: {
+          type: 'object', additionalProperties: false, required: ['name', 'members'],
+          description: 'saveCompound 传完整组合，新建省略 id。成员 id 引用已有配置；dependsOn 指向本组合内上游配置，等待其就绪，无依赖则并行启动。组合失败后可重启，或先停止再修改、删除或启动。',
+          properties: {
+            id: {type: 'string'}, name: {type: 'string'},
+            members: {type: 'array', minItems: 1, items: {
+              type: 'object', additionalProperties: false, required: ['id', 'dependsOn'],
+              properties: {id: {type: 'string'}, dependsOn: {type: 'array', items: {type: 'string'}}},
+            }},
           },
         },
       },
@@ -97,14 +126,18 @@ function createProjectRunTool(ctx, app) {
         if (!args.config || typeof args.config !== 'object' || Array.isArray(args.config)) {
           throw new Error('save 需要 config 对象。');
         }
-        if (Array.isArray(args.config)) throw new Error('配置格式无效。');
         if (/\[REDACTED\]|•+|(?:"|=)\*{3,}"/i.test(JSON.stringify(args.config))) {
           throw new Error('不能保存脱敏占位符，请省略未修改的字段。');
         }
-        const {envKeys, argCount, issueCount, saved, requiresSelection, ...config} = args.config;
+        const {envKeys, argCount, issueCount, saved, requiresSelection, readinessType, ...config} = args.config;
         if (envKeys !== undefined && (!config.id || saved === false)) throw new Error('不能用摘要新建配置，请在面板保存候选。');
         request.config = config;
         request.patchExisting = !!config.id;
+      } else if (args.action === 'saveCompound') {
+        if (!args.compound || typeof args.compound !== 'object' || Array.isArray(args.compound)) {
+          throw new Error('saveCompound 需要 compound 对象。');
+        }
+        request.compound = args.compound;
       } else if (NEEDS_ID.includes(args.action)) {
         if (typeof args.id !== 'string' || !args.id) throw new Error(`${args.action} 需要配置 id。`);
         request.id = args.id;

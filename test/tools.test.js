@@ -142,6 +142,59 @@ test('project_run tool scans, configures, starts, logs, restarts, stops and remo
   assert.ok(after.configs.every(config => config.id !== id && config.id !== longId));
 });
 
+test('tool forwards compound actions and hides member failures and probe details', async () => {
+  const compound = {name: 'Full', members: [{id: 'api', dependsOn: []}, {id: 'web', dependsOn: ['api']}]};
+  const saved = {...compound, id: 'full'};
+  const config = {id: 'api', readiness: {type: 'log', keyword: 'fixture-keyword'}};
+  const run = {id: 'full', status: 'failed', members: {
+    api: {status: 'failed', error: 'fixture-command', owned: true},
+    web: {status: 'skipped', error: 'fixture-dependency', owned: false},
+  }};
+  let request;
+  const tool = createProjectRunTool({workingDirectory: {get: () => '/root'}}, {
+    async dispatch(root, input) {
+      assert.equal(root, '/root');
+      request = input;
+      if (input.op === 'save') return {saved: true, config};
+      if (input.op === 'saveCompound') return {saved: true, compound: saved};
+      if (input.op === 'removeCompound') return {removed: input.id};
+      if (['list', 'scan'].includes(input.op)) {
+        return {configs: [config], runs: {}, compounds: [saved], compoundRuns: {full: run}};
+      }
+      return run;
+    },
+  });
+  const call = async (action, args) => {
+    const result = await tool.execute({action, ...args}, {agent: {session: {}}});
+    assert.doesNotMatch(tool.output.render({}, result)[0].text, /fixture-/);
+    return result;
+  };
+  const summary = (await call('save', {config})).config;
+  assert.equal(summary.readinessType, 'log');
+  assert.deepEqual(request.config, config);
+  await call('save', {config: {...summary, name: 'Renamed'}});
+  assert.equal(request.patchExisting, true);
+  assert.equal(Object.hasOwn(request.config, 'readiness'), false);
+  assert.equal(Object.hasOwn(request.config, 'readinessType'), false);
+  await call('save', {config: {id: 'api', readiness: null}});
+  assert.equal(request.config.readiness, null);
+  assert.deepEqual((await call('saveCompound', {compound})).compound, saved);
+  assert.deepEqual(request, {op: 'saveCompound', compound});
+  for (const action of ['list', 'scan']) {
+    const result = await call(action);
+    assert.deepEqual(result.compounds, [saved]);
+    assert.equal(result.compoundRuns.full.members.api.hasError, true);
+  }
+  for (const action of ['startCompound', 'restartCompound', 'stopCompound', 'removeCompound']) {
+    assert.ok(tool.parameters.properties.action.enum.includes(action));
+    const result = await call(action, {id: 'full'});
+    assert.deepEqual(request, {op: action, id: 'full'});
+    if (action !== 'removeCompound') assert.equal(result.members.web.status, 'skipped');
+  }
+  await assert.rejects(call('startCompound'), /需要配置 id/);
+  await assert.rejects(call('saveCompound'), /需要 compound 对象/);
+});
+
 test('project_run tool validates call context and arguments', async (t) => {
   const storage = await tempDir('tool-store-');
   const app = createApplication(storage);

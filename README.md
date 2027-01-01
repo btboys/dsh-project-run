@@ -57,6 +57,24 @@ npm ci
 4. 选择配置，在面板中点击「运行」，或关闭面板后在工具栏点击绿色三角形快捷运行。
 5. 配置运行中时，工具栏绿色三角形会变为停止方块，点击即可停止；点击提示中的「查看日志」可打开对应配置和实时输出。
 
+## 多服务管理（0.4.0）
+
+1. 为需要等待的服务设置就绪检测。TCP 检查 `127.0.0.1` 端口；HTTP 对本机 `http://` 地址发 GET 请求，接受 2xx，不跟随重定向（`localhost` 使用 IPv4）；日志按本次输出匹配字面关键字。默认超时 30 秒，可设 1–3600000 毫秒。未配置时只等待进程启动。
+2. 在「启动组合」中选择已保存的配置，为每个成员选择依赖。组合与分类分组独立，一个配置可以加入多个组合。组合支持 1–128 个成员，不允许循环依赖。
+3. 启动组合后，无依赖的服务并行启动。上游失败只跳过依赖它的分支；超时不会自动杀进程，排查日志后可停止或重启组合。就绪检测只在启动时执行，不做持续健康监控。
+4. 停止组合只停止该组合启动且未被替换的实例。其他组合复用这些服务时，原组合停止会使复用方失去该服务。编辑或删除组合前先停止，删除配置前先解除引用。TCP/HTTP 启动前检查端口占用，不按端口结束外部进程。
+
+`project_run` 示例（将 `api`、`web` 换成 `list` 返回的配置 ID）：
+
+```json
+{"action":"save","config":{"id":"api","readiness":{"type":"http","url":"http://127.0.0.1:8080/health","timeoutMs":60000}}}
+```
+```json
+{"action":"saveCompound","compound":{"name":"本地联调","members":[{"id":"api","dependsOn":[]},{"id":"web","dependsOn":["api"]}]}}
+```
+
+传 `readiness: null` 清除检测。`saveCompound` 携带组合 ID 时整体更新。用返回的组合 ID 调用 `startCompound`、`stopCompound`、`restartCompound` 或 `removeCompound`；启停在后台执行，用 `list` 查看进度。
+
 ## 使用语义
 
 `project_run` 的 `list`、`scan`、`save` 返回配置摘要：环境变量只列键名，参数、问题和扫描警告只列数量，命令与导入元数据不返回。完整内容请在面板查看。更新只传 `id` 和要改的字段，例如 `{"action":"save","config":{"id":"已有配置ID","name":"本地服务"}}`。未传字段保持不变，显式传入 `env`、`args` 会整体替换对应字段，`env: {}` 清空配置中的环境变量。工具拒绝写入遮蔽占位符。
@@ -93,6 +111,8 @@ npm test
 | `spring.js` | Spring Boot 入口发现、Maven/Gradle 识别与命令映射 |
 | `idea.js` | IDEA Spring Boot 运行配置导入与宏解析 |
 | `runner.js` | 本地配置存储、进程启动/停止、日志与清理 |
+| `readiness.js` | 本机端口预检与启动就绪探测 |
+| `compound-config.js`、`compound.js` | 组合校验、依赖调度、运行实例归属 |
 | `xml.js` | 受限 XML 解析辅助 |
 | `client.js` | 会话标题栏工具栏、运行菜单与配置面板 |
 | `test/` | Node.js 单元与集成测试 |
