@@ -7,7 +7,7 @@ const path = require('node:path');
 const {tempDir, writeFiles} = require('./helpers');
 const {collectFiles, discoverFrontend} = require('../discovery');
 
-test('collectFiles skips dependencies, build output and symlinks, and includes IDEA metadata', async () => {
+test('collectFiles skips dependencies and build output, and includes IDEA metadata', async () => {
   const root = await tempDir();
   await writeFiles(root, {
     'package.json': '{}',
@@ -21,9 +21,6 @@ test('collectFiles skips dependencies, build output and symlinks, and includes I
     '.run/Demo.run.xml': '<component/>',
     'README.md': 'not scanned',
   });
-  const outside = await tempDir();
-  await fs.symlink(outside, path.join(root, 'linked-dir'));
-  await fs.symlink(path.join(outside, 'secret.pom'), path.join(root, 'pom.xml'));
   const warnings = [];
   const files = await collectFiles(root, warnings);
   assert.ok(files.includes('package.json'));
@@ -35,9 +32,26 @@ test('collectFiles skips dependencies, build output and symlinks, and includes I
   assert.ok(!files.includes('node_modules/x/package.json'));
   assert.ok(!files.includes('target/classes/App.java'));
   assert.ok(!files.includes('.idea/other.xml'));
-  assert.ok(!files.includes('pom.xml'));
-  assert.ok(!files.includes('linked-dir/secret.pom'));
   assert.deepEqual(warnings, []);
+});
+
+test('collectFiles does not follow symlinks', async t => {
+  const root = await tempDir();
+  await writeFiles(root, {'package.json': '{}'});
+  const outside = await tempDir();
+  try {
+    await fs.symlink(outside, path.join(root, 'linked-dir'));
+    await fs.symlink(path.join(outside, 'secret.pom'), path.join(root, 'pom.xml'));
+  } catch (error) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code)) {
+      t.skip('Windows 未开启符号链接权限，跳过符号链接夹具');
+      return;
+    }
+    throw error;
+  }
+  await writeFiles(outside, {'secret.pom': '<project/>'});
+  const files = await collectFiles(root, []);
+  assert.deepEqual(files, ['package.json']);
 });
 
 test('frontend discovers every script in every package and infers package managers', async () => {

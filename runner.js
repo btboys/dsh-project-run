@@ -7,6 +7,8 @@ const {createHash, randomUUID} = require('node:crypto');
 const {StringDecoder} = require('node:string_decoder');
 const {normalizeReadiness, endpoint, portBusy, assertPortFree, monitorReadiness} = require('./readiness');
 const {ownsListener} = require('./ports');
+const {ideaIdentity} = require('./idea');
+const {windowsLaunch, windowsEnv} = require('./windows');
 
 const MAX_LOG = 128 * 1024;
 const MAX_RUNS = 5;
@@ -147,11 +149,10 @@ function matchExisting(candidate, configs) {
     if (existing.id === candidate.id) return true;
     const other = existing.metadata || {};
     if (candidate.kind === 'idea') {
-      // Older IDs included the position in workspace.xml. Keep edited imports after reordering.
-      return existing.kind === 'idea' && !!meta.sourceFile && !!meta.configName &&
-        meta.sourceFile === other.sourceFile && meta.configName === other.configName &&
-        meta.activeProfiles === other.activeProfiles && meta.moduleName === other.moduleName &&
-        meta.mainClass === other.mainClass && meta.jvmOptions === other.jvmOptions && meta.programArgs === other.programArgs;
+      const identity = ideaIdentity(meta);
+      if (existing.kind !== 'idea' || !identity || identity !== ideaIdentity(other)) return false;
+      if (!meta.ambiguousSource) return true;
+      return meta.sourceFile === other.sourceFile && !other.ambiguousSource;
     }
     // A usable IDEA import covers automatic Spring discovery, never the reverse.
     if (candidate.kind === 'spring') {
@@ -271,7 +272,8 @@ function createRunner(storageDir, options = {}) {
     if (!run.pid) return;
     try {
       if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(run.pid), '/T', '/F'], {stdio: 'ignore', windowsHide: true});
+        spawn('taskkill', ['/pid', String(run.pid), '/T', '/F'], {stdio: 'ignore', windowsHide: true})
+          .once('error', error => { run.error = error.message; });
       } else {
         process.kill(-run.pid, signal);
       }
@@ -304,9 +306,15 @@ function createRunner(storageDir, options = {}) {
       return resolved;
     }
     const check = normalizeReadiness(config.readiness);
-    const before = config.beforeRun;
-    return {cwdAbs, command: resolveCommand(config.command), check, target: endpoint(check),
-      beforeCommand: before && resolveCommand(before.command), fileEnv: await readEnvironment(rootReal, config.envFile)};
+    const fileEnv = await readEnvironment(rootReal, config.envFile);
+    const launchEnv = {...fileEnv, ...config.env};
+    const env = process.platform === 'win32' ? windowsEnv(process.env, fileEnv, config.env || {}) : {...process.env, ...launchEnv};
+    const stage = ({command, args = []}) => {
+      const file = resolveCommand(command);
+      return process.platform === 'win32' ? windowsLaunch(file, args, env, cwdAbs) : {command: file, file, args};
+    };
+    return {cwdAbs, check, target: endpoint(check), launchEnv, env, main: await stage(config),
+      before: config.beforeRun && await stage(config.beforeRun)};
   }
 
   async function checkPort(target) {
@@ -319,17 +327,31 @@ function createRunner(storageDir, options = {}) {
     if (current && (current.status === 'running' || current.status === 'stopping')) {
       throw new Error('该配置已在运行，不能重复启动。');
     }
-    const {cwdAbs, command, check, target, fileEnv, beforeCommand} = await prepareStart(rootReal, config);
+    const history = current?.runId ? [{...summary(current), cursor: current.cursor, text: current.text,
+      launchEnv: current.launchEnv, launchArgs: current.launchArgs}, ...current.history].slice(0, MAX_RUNS - 1) : [];
+    let prepared;
+    try {
+      prepared = await prepareStart(rootReal, config);
+    } catch (error) {
+      // Windows resolves explicit files before spawn; keep fresh-start failures observable like spawn errors.
+      if (process.platform !== 'win32' || !/^启动文件不可用/.test(error.message)) throw error;
+      const now = Date.now();
+      const failed = {id: config.id, root: rootReal, status: 'failed', text: '', child: null, pid: null,
+        runId: randomUUID(), cursor: 0, readiness: config.readiness || config.beforeRun ? 'failed' : null,
+        target: null, exitCode: null, signal: null, startedAt: now, endedAt: now, error: error.message,
+        stopRequested: false, truncated: false, killTimer: null, launchEnv: {}, launchArgs: [], history,
+        done: Promise.resolve()};
+      runs.set(`${rootReal}\0${config.id}`, failed);
+      return summary(failed);
+    }
+    const {cwdAbs, main, check, target, launchEnv, env, before} = prepared;
     if (target) await checkPort(target);
     if (disposed) throw new Error('插件正在卸载，无法启动配置。');
-    const args = Array.isArray(config.args) ? config.args : [];
-    const launchEnv = {...fileEnv, ...config.env};
-    const env = {...process.env, ...launchEnv};
     const run = {id: config.id, root: rootReal, status: 'running', text: '', child: null, pid: null,
-      runId: randomUUID(), cursor: 0, readiness: check || beforeCommand ? 'starting' : null, target,
+      runId: randomUUID(), cursor: 0, readiness: check || before ? 'starting' : null, target,
       exitCode: null, signal: null, startedAt: Date.now(), endedAt: null, error: null,
       stopRequested: false, truncated: false, killTimer: null,
-      launchEnv, launchArgs: beforeCommand ? [...config.beforeRun.args, ...args] : args};
+      launchEnv, launchArgs: before ? [...config.beforeRun.args, ...config.args] : config.args || []};
     const key = `${rootReal}\0${config.id}`;
     // Another project can start while we await the OS port check.
     if (target) {
@@ -337,17 +359,18 @@ function createRunner(storageDir, options = {}) {
       reserved.add(target.key);
     }
     // Archive only log data, never child handles, timers or previous history chains.
-    run.history = current?.runId ? [{...summary(current), cursor: current.cursor, text: current.text,
-      launchEnv: current.launchEnv, launchArgs: current.launchArgs}, ...current.history].slice(0, MAX_RUNS - 1) : [];
+    run.history = history;
     runs.set(key, run);
     let resolveDone;
     run.done = new Promise(resolve => { resolveDone = resolve; });
-    return launch(beforeCommand, beforeCommand ? config.beforeRun.args : args);
+    return launch(before || main);
 
-    async function launch(pre, stageArgs) {
+    async function launch(stage) {
+      const pre = stage === before;
       run.pid = null;
       try {
-        run.child = spawn(pre || command, stageArgs, {cwd: cwdAbs, env, shell: false, windowsHide: true,
+        run.child = spawn(stage.command, stage.args, {cwd: cwdAbs, env, shell: false, windowsHide: true,
+          windowsVerbatimArguments: !!stage.windowsVerbatimArguments,
           detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe']});
       } catch (error) {
         if (target) reserved.delete(target.key);
@@ -370,7 +393,7 @@ function createRunner(storageDir, options = {}) {
         append(run, stdout.end() + stderr.end());
         if (pre && !run.stopRequested && !disposed && !error && code === 0) {
           run.readiness = check ? 'starting' : null;
-          void launch(null, args);
+          void launch(main);
           return;
         }
         if (target) reserved.delete(target.key);
@@ -559,7 +582,7 @@ function createRunner(storageDir, options = {}) {
       if (!config) throw new Error('找不到该启动配置。');
       const current = runFor(rootReal, id);
       if (current?.status === 'running') {
-        const {command, target} = await prepareStart(rootReal, config);
+        const {main, before, target} = await prepareStart(rootReal, config);
         if (target) {
           const sameTarget = current.target?.key === target.key;
           if (reserved.has(target.key) && !sameTarget) {
@@ -570,10 +593,12 @@ function createRunner(storageDir, options = {}) {
             throw new Error(`端口 ${target.port} 已被占用，未启动新进程。`);
           }
         }
-        if (path.isAbsolute(command)) {
-          const executable = await fs.stat(command).catch(() => null);
-          if (!executable?.isFile()) throw new Error('启动文件不可用，未停止原进程。');
-          await fs.access(command, fs.constants.X_OK);
+        for (const file of new Set([main.file, main.command, before?.file, before?.command])) {
+          if (!file || !path.isAbsolute(file)) continue;
+          try {
+            if (!(await fs.stat(file)).isFile()) throw new Error();
+            await fs.access(file, fs.constants.X_OK);
+          } catch { throw new Error('启动文件不可用，未停止原进程。'); }
         }
       }
       const stopped = await stopInternal(rootReal, id);

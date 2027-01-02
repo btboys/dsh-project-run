@@ -10,6 +10,26 @@ const EVIDENCE = {'build descriptor': '构建文件的主类声明', source: '�
 const {copyDraft, commandLine, springFields, envToText, parseEnvText, previewRows, maskSecrets} =
   new Function('EVIDENCE', helpers + 'return {copyDraft, commandLine, springFields, envToText, parseEnvText, previewRows, maskSecrets}')(EVIDENCE);
 
+test('dirty editors guard close and log navigation until discard is accepted', () => {
+  const guards = source.slice(source.indexOf('const dirty = useRef'), source.indexOf('navigation.current = viewLog'));
+  let accepted = false, closed = false, selected;
+  const ui = new Function('window', 'onClose', 'setSelectedId', `
+    const busy = false, useRef = current => ({current}), setEditing = () => {}, setTab = () => {}, setConfirmDelete = () => {};
+    ${guards.slice(0, guards.lastIndexOf('useEffect('))}
+    return {dirty, compoundDirty, close, viewLog};
+  `)({confirm: () => accepted}, () => closed = true, id => selected = id);
+  ui.dirty.current = true;
+  ui.close(); ui.viewLog('b');
+  assert.equal(closed, false);
+  assert.equal(selected, undefined);
+  assert.equal(ui.dirty.current, true);
+  accepted = true; ui.viewLog('b');
+  assert.equal(selected, 'b');
+  assert.equal(ui.dirty.current, false);
+  accepted = false; ui.compoundDirty.current = true; ui.close();
+  assert.equal(closed, false);
+});
+
 async function panel({refresh: refreshImpl} = {}) {
   const root = await tempDir(), storage = await tempDir();
   const runner = createRunner(storage);
@@ -17,6 +37,7 @@ async function panel({refresh: refreshImpl} = {}) {
   const noop = () => {};
   const editor = new Function('rpc', 'noop', 'refreshImpl', helpers + `
     let editing, selected, busy = '';
+    const dirty = {current: false};
     const sessionId = 's', setNotice = noop, setConfirmDelete = noop, refresh = refreshImpl || noop, setTab = noop,
       setError = e => { if (e) throw Error(e); }, setBusy = b => busy = b,
       setEditing = e => editing = e, setSelectedId = id => selected = id;
@@ -259,6 +280,15 @@ test('multiline env values round trip without splitting into new keys', async ()
   assert.equal(parseEnvText('VALUE=a\\nb').VALUE, 'a\nb');
   assert.equal(parseEnvText('VALUE=a\\rb').VALUE, 'a\rb');
   assert.equal(parseEnvText('VALUE=C:\\Users\\bin').VALUE, 'C:\\Users\\bin');
+});
+
+test('main and preparation previews mask compound keys without hiding ordinary flags', () => {
+  for (const key of ['--secret-key', '--secretKey', '-Dsecret.key', '--private_key', '--session-key']) {
+    const preview = commandLine({command: 'node', args: [`${key}=fixture1`, key, 'fixture2', '--tokenizer=visible']});
+    assert.doesNotMatch(preview, /fixture/);
+    assert.match(preview, /tokenizer=visible/);
+  }
+  assert.doesNotMatch(maskSecrets('https://example.org/?private_key=fixture'), /fixture/);
 });
 
 test('command preview shows ordinary arguments and masks only sensitive values', () => {

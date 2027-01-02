@@ -8,6 +8,52 @@ const {tempDir, writeFiles, JAVA_APP, POM} = require('./helpers');
 const {createApplication} = require('../application');
 
 const NODE = process.execPath;
+const mvnw = process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw';
+
+function ideaXml(vm, env = 'one') {
+  return `<configuration name="Orders" type="SpringBootApplicationConfigurationType">
+    <module name="app"/><option name="SPRING_BOOT_MAIN_CLASS" value="com.example.App"/>
+    <option name="VM_PARAMETERS" value="${vm}"/><envs><env name="MODE" value="${env}"/></envs>
+  </configuration>`;
+}
+
+test('IDEA moves and option edits preserve existing imports, including renamed legacy IDs', async t => {
+  const root = await tempDir();
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  await writeFiles(root, {'app/pom.xml': POM, '.idea/workspace.xml': ideaXml('-Xmx256m')});
+  const [original] = (await app.scan(root)).configs;
+  await writeFiles(root, {'.idea/workspace.xml': ideaXml('-Xmx512m')});
+  const changed = await app.scan(root);
+  assert.deepEqual(changed.added, []);
+  assert.deepEqual(changed.configs, [original]);
+  assert.equal(changed.candidates[0].saved, true);
+  assert.match(changed.warnings.join(' '), /保留/);
+  await app.dispatch(root, {op: 'remove', id: original.id});
+  const custom = {...original, id: 'legacy', name: 'Custom', env: {MODE:'custom'}};
+  await app.dispatch(root, {op:'save', config:custom});
+  await writeFiles(root, {'.idea/workspace.xml': '<project/>', '.run/Orders.run.xml':ideaXml('-Xmx256m')});
+  const moved = await app.scan(root);
+  assert.deepEqual(moved.configs, [custom]);
+  assert.equal(moved.candidates[0].saved, true);
+});
+
+test('conflicting IDEA copies require a choice and preserve both alternatives across rescans', async t => {
+  const root = await tempDir();
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  await writeFiles(root, {'app/pom.xml': POM, '.idea/runConfigurations/Orders.xml': ideaXml('', 'old'),
+    '.run/Orders.run.xml': ideaXml('', 'new')});
+  const result = await app.scan(root);
+  assert.deepEqual(result.added, []);
+  assert.equal(result.candidates.length, 2);
+  assert.ok(result.candidates.every(c => c.requiresSelection && !c.saved));
+  const selected = result.candidates.find(c => c.env.MODE === 'new');
+  await app.dispatch(root, {op:'save', config:selected});
+  const again = await app.scan(root);
+  assert.deepEqual(again.configs.map(c => c.env.MODE), ['new']);
+  assert.deepEqual(again.candidates.filter(c => c.saved).map(c => c.env.MODE), ['new']);
+});
 
 test('IDEA profiles remain independent across scans, reordering and late imports', async t => {
   const root = await tempDir();
@@ -66,11 +112,11 @@ test('scan auto-saves discovery results, does not execute project code, and is i
     }),
     'pnpm-lock.yaml': 'lockfileVersion: 9\n',
     'packages/web/package.json': JSON.stringify({scripts: {dev: 'vite'}}),
-    'mvnw': '#!/bin/sh\necho "FAKE MVN $@"\nprintf ran > executed-by-mvn\nexit 0\n',
+    [mvnw]: process.platform === 'win32' ? '@echo FAKE MVN %*\r\n@echo ran > executed-by-mvn\r\n' : '#!/bin/sh\necho "FAKE MVN $@"\nprintf ran > executed-by-mvn\nexit 0\n',
     'pom.xml': POM,
     'src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
   });
-  await fs.chmod(path.join(root, 'mvnw'), 0o755);
+  await fs.chmod(path.join(root, mvnw), 0o755);
   const app = createApplication(storage);
   t.after(() => app.dispose());
   const result = await app.dispatch(root, {op: 'scan'});
@@ -86,7 +132,7 @@ test('scan auto-saves discovery results, does not execute project code, and is i
   assert.equal(web.command, 'pnpm');
   assert.equal(web.args[1], 'dev');
   const spring = result.configs.find(c => c.kind === 'spring');
-  assert.equal(spring.command, './mvnw');
+  assert.equal(spring.command, `./${mvnw}`);
   assert.ok(spring.args.includes('-Dspring-boot.run.main-class=com.example.App'));
 
   const modified = await app.dispatch(root, {op: 'save', config: {...spring, name: 'My Orders', env: {SERVER_PORT: '9090'}}});

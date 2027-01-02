@@ -26,16 +26,24 @@ function summary({id, name, kind, cwd, env, args, issues, saved, requiresSelecti
     ...(saved !== undefined && {saved}), ...(requiresSelection && {requiresSelection})};
 }
 
+const sensitive = String.raw`(?:authorization|password|passwd|secret|token|(?:api|access|secret|private|session)[-_.]?key|bearer)`;
+const sensitiveArg = new RegExp(sensitive + '(?:=([\\s\\S]+)|$)', 'i');
+const sensitiveLog = new RegExp(sensitive + String.raw`["']?[ \t]*[:= \t][^\r\n]*`, 'gi');
+const nestedArg = new RegExp(sensitive + String.raw`(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))`, 'gi');
+
 function redactLog(text, env, args) {
   const secrets = new Set(Object.values(env || {}).filter(Boolean));
   for (const [index, arg] of args.entries()) {
-    const match = /(?:password|passwd|secret|token|api[-_]?key|access[-_]?key)(?:=(.+)|$)/i.exec(arg);
+    if (/^(?:-Dspring-boot\.run\.(?:arguments|jvmArguments)|--args)=/.test(arg)) {
+      for (const [, double, single, plain] of arg.matchAll(nestedArg)) secrets.add(double || single || plain);
+    }
+    const match = sensitiveArg.exec(arg);
     if (!match) continue;
     const value = match[1] || args[index + 1];
     if (value) secrets.add(value);
   }
   // Mask in place so short values cannot multiply the size of a log or rewrite a marker.
-  text = text.replace(/(?:authorization|password|passwd|secret|token|api[-_]?key|access[-_]?key|bearer)["']?[ \t]*[:= \t][^\r\n]*/gi, '[REDACTED]');
+  text = text.replace(sensitiveLog, '[REDACTED]');
   for (const value of [...secrets].sort((a, b) => b.length - a.length)) {
     text = text.replaceAll(value, '•'.repeat(value.length));
   }

@@ -5,7 +5,16 @@ const assert = require('node:assert/strict');
 const {Readable} = require('node:stream');
 const {tempDir, writeFiles} = require('./helpers');
 const {createApplication} = require('../application');
-const {createProjectRunTool, ACTIONS} = require('../tools');
+const {createProjectRunTool, ACTIONS, redactLog} = require('../tools');
+
+test('log and export filter hides compound key values even when printed separately', () => {
+  for (const key of ['--secret-key', '--secretKey', '-Dsecret.key', '--private_key', '--session-key']) {
+    const text = `${key}=fixture1\nfixture2\nfixture3\nfixture4\n--tokenizer=visible`;
+    const masked = redactLog(text, {}, [key, 'fixture2', `${key}=fixture3`, `-Dspring-boot.run.arguments=${key}=fixture4 --port=90`]);
+    assert.doesNotMatch(masked, /fixture/);
+    assert.match(masked, /tokenizer=visible/);
+  }
+});
 
 const SIGNAL = new AbortController().signal;
 

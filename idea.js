@@ -52,7 +52,7 @@ function applyMacros(raw, field, root, moduleDir) {
   };
 }
 
-function parseDotIdeaPreferences(root, files) {
+function parseDotIdeaPreferences(files) {
   const pomDirs = new Set(), gradleBuildDirs = new Set(), settingsDirs = new Set();
   for (const file of files) {
     const dir = path.posix.dirname(file), name = path.posix.basename(file);
@@ -64,7 +64,7 @@ function parseDotIdeaPreferences(root, files) {
 }
 
 async function buildModuleResolver(root, files, warnings) {
-  const maps = parseDotIdeaPreferences(root, files);
+  const maps = parseDotIdeaPreferences(files);
   const fileSet = new Set(files);
   const moduleDirs = new Map();
   const gradlePaths = new Map();
@@ -113,7 +113,9 @@ async function buildModuleResolver(root, files, warnings) {
       const file = settingsDir === '.' ? name : `${settingsDir}/${name}`;
       if (!fileSet.has(file)) continue;
       try {
-        const source = await fs.readFile(path.join(root, file), 'utf8');
+        const target = path.join(root, file);
+        if ((await fs.stat(target)).size > MAX_FILE) throw new Error('文件超过大小上限');
+        const source = await fs.readFile(target, 'utf8');
         for (const item of settingsIncludes(source)) {
           const dir = posix(path.posix.normalize(path.posix.join(settingsDir, item.dir)));
           if (dir.startsWith('../')) continue;
@@ -134,14 +136,15 @@ async function buildModuleResolver(root, files, warnings) {
   return {resolveModule, maps, gradlePaths};
 }
 
-function moduleBuildInfo(root, files, moduleDir, warnings, gradlePaths) {
+function moduleBuildInfo(files, moduleDir, gradlePaths) {
   const fileSet = new Set(files);
   const pom = moduleDir === '.' ? 'pom.xml' : `${moduleDir}/pom.xml`;
   const gradleFiles = ['build.gradle', 'build.gradle.kts']
     .map(name => moduleDir === '.' ? name : `${moduleDir}/${name}`)
     .filter(name => fileSet.has(name));
   const hasPom = fileSet.has(pom);
-  const isGradle = gradleFiles.length > 0;
+  const isGradle = gradleFiles.length > 0 || gradlePaths.has(moduleDir) || ['settings.gradle', 'settings.gradle.kts']
+    .some(name => fileSet.has(path.posix.join(moduleDir, name)));
   if (hasPom && isGradle) {
     return {issue: `目录 ${moduleDir} 同时存在 Maven 与 Gradle 构建描述，无法自动识别构建工具。`};
   }
@@ -175,11 +178,16 @@ function gradleMainClassIssue(springCandidates, moduleDir, mainClass) {
   return `Gradle bootRun 不能从命令行指定启动类 ${mainClass}；请在 build.gradle 中声明 mainClass，或确保模块生产源码只有一个该启动类。`;
 }
 
+function ideaIdentity(meta) {
+  if (typeof meta?.sourceFile !== 'string' || !meta.sourceFile || !meta.configName) return null;
+  const project = meta.sourceFile.replace(/(?:^|\/)\.(?:run|idea)\/.*$/, '');
+  return JSON.stringify([project, meta.configName, meta.moduleName, meta.mainClass]);
+}
+
 async function discoverIdea(root, files, springCandidates = [], warnings = []) {
-  const fileSet = new Set(files);
   const resolver = await buildModuleResolver(root, files, warnings);
   const candidates = [];
-  const seen = new Set();
+  const variants = new Map();
   const configFiles = files
     .filter(file => /(^|\/)\.run\/[^/]+\.run\.xml$/.test(file) ||
       /(^|\/)\.idea\/runConfigurations\/[^/]+\.xml$/.test(file) ||
@@ -209,11 +217,6 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
       const mainClass = mainClassRaw.trim();
       if (!mainClass) issues.push('IDEA 配置未指定 Spring Boot 启动类。');
       if (!moduleName) issues.push('IDEA 配置未指定模块。');
-
-      const signature = JSON.stringify([configName, moduleName, mainClass, optionValue(config, 'ACTIVE_PROFILES') || '',
-        optionValue(config, 'VM_PARAMETERS') || '', optionValue(config, 'PROGRAM_PARAMETERS') || '']);
-      if (seen.has(signature)) continue;
-      seen.add(signature);
 
       const moduleResolution = moduleName ? resolver.resolveModule(moduleName) : {issue: null};
       if (moduleResolution.issue) issues.push(moduleResolution.issue);
@@ -256,6 +259,9 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
       const profilesRaw = optionValue(config, 'ACTIVE_PROFILES') || '';
       const profiles = applyMacros(profilesRaw, 'Spring Profile', root, moduleDir);
       if (profiles.issue) issues.push(profiles.issue);
+      if (profiles.value && Object.hasOwn(env, 'SPRING_PROFILES_ACTIVE') && env.SPRING_PROFILES_ACTIVE !== profiles.value) {
+        issues.push('IDEA Profile 与 SPRING_PROFILES_ACTIVE 冲突，请核对并明确选择运行环境。');
+      }
       const jvmRaw = optionValue(config, 'VM_PARAMETERS') || '';
       const jvm = applyMacros(jvmRaw, 'JVM 参数', root, moduleDir);
       if (jvm.issue) issues.push(jvm.issue);
@@ -301,7 +307,6 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
         }
       }
 
-      const id = idFor('idea', [file, signature]);
       const metadata = {
         sourceFile: file, configName, moduleName, moduleDir, mainClass: mainClass || null,
         tool: null, modulePath: null, settingsRoot: null, jdk, jdkDisplay,
@@ -311,7 +316,7 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
       };
 
       if (moduleResolution.dir) {
-        const build = moduleBuildInfo(root, files, moduleDir, warnings, resolver.gradlePaths);
+        const build = moduleBuildInfo(files, moduleDir, resolver.gradlePaths);
         if (build.issue) issues.push(build.issue);
         else {
           metadata.tool = build.tool;
@@ -340,13 +345,30 @@ async function discoverIdea(root, files, springCandidates = [], warnings = []) {
         command = '';
         args = [];
       }
-      candidates.push({
+      const identity = ideaIdentity(metadata);
+      const signature = JSON.stringify([profilesRaw, jvmRaw, programRaw, workingDirectory, altEnabled, altRaw,
+        Object.keys(env).sort().map(key => [key, env[key]]), beforeLaunch]);
+      if (!variants.has(identity)) variants.set(identity, new Map());
+      const group = variants.get(identity);
+      if (group.has(signature)) continue;
+      const id = idFor('idea', [file, identity, signature]);
+      const candidate = {
         id, kind: 'idea', name: configName, cwd, command, args, env: resultEnv,
         issues, notes, metadata
-      });
+      };
+      group.set(signature, candidate);
+      candidates.push(candidate);
+    }
+  }
+  for (const group of variants.values()) {
+    if (group.size < 2) continue;
+    for (const item of group.values()) {
+      item.requiresSelection = true;
+      item.metadata.ambiguousSource = true;
+      item.notes.push('存在同名但设置不同的 IDEA 配置，请核对来源和环境后选择。');
     }
   }
   return candidates.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
-module.exports = {discoverIdea, resolveMacros};
+module.exports = {discoverIdea, resolveMacros, ideaIdentity};

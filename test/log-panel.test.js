@@ -7,6 +7,43 @@ const helpers = source.slice(source.indexOf('const ANSI_SEQ_RE'), source.indexOf
   + source.slice(source.indexOf('function filterLogLines'), source.indexOf('function ProjectRunPanel'));
 const filter = new Function(helpers + '\nreturn filterLogLines;')();
 
+test('log scrolling survives short filters, resets on new runs and confirms cleanup', () => {
+  const el = {scrollHeight: 500, clientHeight: 100, scrollTop: 0};
+  const refs = [{current: el}, {current: true}], deps = [], buttons = {};
+  let scroll, dialog, cleared = 0;
+  const h = (type, props, label) => {
+    if (props?.onScroll) scroll = () => props.onScroll({currentTarget: el});
+    if (props?.role === 'alertdialog') dialog = props;
+    if (type === 'button') buttons[label] = props;
+  };
+  const render = new Function('h', 'refs', 'deps', 'clear', helpers + `
+    const highlightLog = () => [], Status = null, serviceStatus = () => '', fmtTime = () => '', useMemo = f => f();
+    let s,r,e;
+    const useRef = () => refs[r++], useState = () => {const i=s++; return [state[i], v => state[i]=v];};
+    const useEffect = (fn, next) => {const i=e++; if (i && next.some((v,j) => v !== deps[i]?.[j])) fn(); deps[i]=next;};
+    const state = ['', '', '', null, '', false];
+    return (runId, text, past = '') => {
+      s=r=e=0;
+      state[2] = past; state[3] = {runId:past, text};
+      return LogDock({id:'a', clear, log:{runId, text, history:[{runId}, {runId:'old'}]}});
+    };`)(h, refs, deps, () => cleared++);
+  render('a', 'one');
+  assert.equal(el.scrollTop, 500);
+  el.scrollTop = 20; scroll();
+  el.scrollHeight = 100; el.scrollTop = 0; scroll();
+  el.scrollHeight = 500; render('a', 'two');
+  assert.equal(el.scrollTop, 0);
+  render('b', 'two');
+  assert.equal(el.scrollTop, 500);
+  render('b', 'past', 'old');
+  assert.equal(el.scrollTop, 0);
+  buttons['清理历史'].onClick(); render('b', 'two');
+  assert.equal(dialog['aria-label'], '清理历史日志');
+  assert.equal(buttons['取消'].autoFocus, true);
+  assert.equal(cleared, 0);
+  buttons['确认清理'].onClick(); assert.equal(cleared, 1);
+});
+
 test('literal search ignores ANSI and case, keeps original colors and combines with the first level', () => {
   const warning = '[\x1b[33mWARNING\x1b[0m] Server [2]';
   const text = `${warning}\nINFO no error [2]\nerror other\n`;

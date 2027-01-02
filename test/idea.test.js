@@ -2,12 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const {tempDir, writeFiles, JAVA_APP, POM} = require('./helpers');
 const {discoverIdea, resolveMacros} = require('../idea');
 const {discoverSpring} = require('../spring');
 
+const mvnw = process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw';
+const gradlew = process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
 const baseFiles = [
-  'pom.xml', 'mvnw', 'app/pom.xml', 'app/app.iml',
+  'pom.xml', mvnw, 'app/pom.xml', 'app/app.iml',
   'app/src/main/java/com/example/App.java',
   '.idea/workspace.xml',
 ];
@@ -16,7 +19,7 @@ async function baseProject() {
   const root = await tempDir();
   await writeFiles(root, {
     'pom.xml': '<project><artifactId>parent</artifactId></project>',
-    'mvnw': '#!/bin/sh\n',
+    [mvnw]: '#!/bin/sh\n',
     'app/pom.xml': POM,
     'app/app.iml': '<module type="JAVA_MODULE" version="4"><component name="NewModuleRootManager"><content url="file://$PROJECT_DIR$/app" /></component></module>',
     'app/src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
@@ -50,7 +53,7 @@ test('workspace.xml Spring Boot configuration maps module, options, env and mvnw
   assert.equal(c.kind, 'idea');
   assert.equal(c.name, 'Orders');
   assert.equal(c.cwd, 'app');
-  assert.equal(c.command, '../mvnw');
+  assert.equal(c.command, `../${mvnw}`);
   assert.equal(c.metadata.tool, 'maven');
   assert.equal(c.metadata.moduleDir, 'app');
   assert.equal(c.metadata.mainClass, 'com.example.App');
@@ -112,7 +115,7 @@ test('unsupported before-launch task is reported; Make is accepted', async () =>
 test('existing absolute JDK directory becomes JAVA_HOME; missing directory is an issue', async () => {
   const root = await baseProject();
   const jdk = await tempDir('fake-jdk-');
-  await writeFiles(jdk, {'bin/java': '#!/bin/sh\n'});
+  await writeFiles(jdk, {[process.platform === 'win32' ? 'bin/java.exe' : 'bin/java']: '#!/bin/sh\n'});
   await writeFiles(root, {
     '.run/Jdk.run.xml': springConfig('', {name: 'Jdk'}).replace('<envs>',
       `<option name="ALTERNATIVE_JRE_PATH_ENABLED" value="true" /><option name="ALTERNATIVE_JRE_PATH" value="${jdk}" /><envs>`),
@@ -160,13 +163,13 @@ test('Gradle module is detected from project files and bootRun is generated', as
   const root = await tempDir();
   await writeFiles(root, {
     'settings.gradle': "include ':service'",
-    'gradlew': '#!/bin/sh\n',
+    [gradlew]: '#!/bin/sh\n',
     'service/build.gradle': 'plugins { id "org.springframework.boot" version "3.3.0" }\n',
     'service/src/main/java/com/example/Api.java': JAVA_APP('com.example', 'Api'),
     '.run/Api.run.xml': springConfig('', {name: 'Api', module: 'service', main: 'com.example.Api',
       vm: '', program: '--server.port=8081', work: '$MODULE_WORKING_DIR$'}),
   });
-  const files = ['settings.gradle', 'gradlew', 'service/build.gradle',
+  const files = ['settings.gradle', gradlew, 'service/build.gradle',
     'service/src/main/java/com/example/Api.java', '.run/Api.run.xml'];
   const spring = await discoverSpring(root, files, []);
   const candidates = await discoverIdea(root, files, spring, []);
@@ -174,7 +177,7 @@ test('Gradle module is detected from project files and bootRun is generated', as
   const [c] = candidates;
   assert.equal(c.metadata.tool, 'gradle');
   assert.equal(c.cwd, 'service');
-  assert.equal(c.command, '../gradlew');
+  assert.equal(c.command, `../${gradlew}`);
   assert.ok(c.args.includes(':service:bootRun'));
   assert.ok(c.args.includes('-p', '..'));
   assert.ok(c.args.includes('--args=--server.port=8081'));
@@ -219,6 +222,32 @@ test('Gradle projectDir override is honored for IDEA module task paths', async (
   assert.deepEqual(c.issues, []);
 });
 
+test('IDEA conflicting Profile and env never produce runnable commands, including empty overrides', async () => {
+  const root = await baseProject();
+  for (const value of ['prod', '', 'dev']) {
+    await writeFiles(root, {'.idea/workspace.xml': springConfig('', {env: `<env name="SPRING_PROFILES_ACTIVE" value="${value}"/>`})});
+    const [c] = await discoverIdea(root, baseFiles);
+    assert.equal(c.env.SPRING_PROFILES_ACTIVE, value);
+    if (value === 'dev') assert.deepEqual(c.issues, []);
+    else {
+      assert.equal(c.command, '');
+      assert.match(c.issues.join(' '), /Profile.*冲突/);
+    }
+  }
+});
+
+test('IDEA handles included Gradle modules without a local build file', async () => {
+  const root = await tempDir();
+  const project = {'settings.gradle': "include ':service:web'", 'gradlew': '',
+    'service/web/src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
+    '.run/Web.run.xml': springConfig('', {module:'web', vm:'', work:'$PROJECT_DIR$'})};
+  await writeFiles(root, project);
+  const files = Object.keys(project);
+  const [c] = await discoverIdea(root, files, await discoverSpring(root, files));
+  assert.deepEqual(c.issues, []);
+  assert.ok(c.args.includes(':service:web:bootRun'));
+});
+
 test('IDEA working directory that does not exist is reported as an issue', async () => {
   const root = await baseProject();
   await writeFiles(root, {'.idea/workspace.xml': `<project version="4"><component name="RunManager">${
@@ -230,6 +259,6 @@ test('IDEA working directory that does not exist is reported as an issue', async
 
 test('resolveMacros resolves known project macros and reports unknown ones', () => {
   const result = resolveMacros('$PROJECT_DIR$/x $MODULE_WORKING_DIR$ $UNKNOWN$', '/repo', 'app');
-  assert.equal(result.value, '/repo/x /repo/app $UNKNOWN$');
+  assert.equal(result.value, `/repo/x ${path.join('/repo', 'app')} $UNKNOWN$`);
   assert.deepEqual(result.unknown, ['$UNKNOWN$']);
 });

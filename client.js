@@ -308,15 +308,15 @@ window.__ModuleLoader__.load({
       const executable = /\s|=|@/.test(command) ? '' : command;
       const issues = !executable || config.issues?.length || kept.length !== args.length || Object.keys(config.env || {}).length || config.readiness
         || config.envFile || config.beforeRun
-        ? ['副本未复制环境变量、环境文件、启动前任务、自定义参数、就绪检测和原识别信息。请补全并核对启动配置。'] : [];
+        ? [(executable ? '' : '启动命令未复制。') + '副本未复制环境变量、环境文件、启动前任务、自定义参数、就绪检测和原识别信息。请补全并核对启动配置。'] : [];
       return {id: newConfigId(), name: `${name}（副本）`, group, cwd, kind, command: executable, args: kept, env: {}, issues};
     }
 
     const SECRET_SEGMENTS = new Set(['password', 'passwd', 'pwd', 'pass', 'secret', 'token', 'apikey', 'accesskey',
-      'credential', 'credentials', 'authorization', 'cookie', 'bearer']);
+      'secretkey', 'privatekey', 'sessionkey', 'credential', 'credentials', 'authorization', 'cookie', 'bearer']);
 
     function isSecretKey(key) {
-      const text = String(key).replace(/^-+/, '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2');
+      const text = String(key).replace(/^-D/, '').replace(/^-+/, '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2');
       const parts = text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
       if (!parts.length) return false;
       if (SECRET_SEGMENTS.has(parts[parts.length - 1])) return true;
@@ -326,7 +326,7 @@ window.__ModuleLoader__.load({
     function maskUrlCredentials(text) {
       return String(text)
         .replace(/\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^\s/@]+)@/g, '$1•••@')
-        .replace(/([?&][^=&#\s"']*(?:password|passwd|secret|token|api[-_]?key|access[-_]?key|credential|authorization|cookie)[^=&#\s"']*=)([^&#\s"']*)/gi, '$1•••');
+        .replace(/([?&][^=&#\s"']*(?:password|passwd|secret|token|(?:api|access|private|session)[-_.]?key|credential|authorization|cookie)[^=&#\s"']*=)([^&#\s"']*)/gi, '$1•••');
     }
 
     function lineTokens(line) {
@@ -1112,6 +1112,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('');
       const [confirm, setConfirm] = useState(false);
       const logRef = useRef(null);
+      const follow = useRef(true);
       const history = log.history || [];
       const selected = historyId && history.find(item => item.runId === historyId);
       useEffect(() => {
@@ -1130,9 +1131,10 @@ window.__ModuleLoader__.load({
       const nodes = useMemo(() => highlightLog(text).map((token, index) => token.cls
         ? h('span', {key: index, className: token.cls, style: token.color ? {color: token.color} : undefined}, token.text)
         : token.color ? h('span', {key: index, style: {color: token.color}}, token.text) : token.text), [text]);
+      useEffect(() => { follow.current = !historyId; }, [historyId, source?.runId]);
       useEffect(() => {
-        if (logRef.current) logRef.current.scrollTop = historyId ? 0 : logRef.current.scrollHeight;
-      }, [text, historyId]);
+        if (logRef.current && (historyId || follow.current)) logRef.current.scrollTop = historyId ? 0 : logRef.current.scrollHeight;
+      }, [text, historyId, source?.runId]);
 
       async function download() {
         setError('');
@@ -1164,16 +1166,21 @@ window.__ModuleLoader__.load({
           h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: !text || !source?.runId,
             title: '按筛选导出，已隐藏已知敏感值，分享前请复查', onClick: download}, '导出'),
           h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: busy || history.length < 2, onClick: () => setConfirm(true)}, '清理历史')),
-        confirm && h('div', {className: 'dpr-confirm', role: 'alertdialog'}, '只保留最近一次运行的日志？',
-          h('button', {type: 'button', className: 'dpr-btn', onClick: () => setConfirm(false)}, '取消'),
-          h('button', {type: 'button', className: 'dpr-btn', disabled: busy, onClick: () => { setConfirm(false); clear(); }}, '确认清理')),
+        confirm && h('div', {className: 'dpr-confirm', role: 'alertdialog', 'aria-label': '清理历史日志'},
+          h('span', null, '只保留最近一次运行的日志？其他日志清理后无法恢复。'),
+          h('div', {className: 'dpr-confirm-actions'},
+            h('button', {type: 'button', autoFocus: true, className: 'dpr-btn', onClick: () => setConfirm(false)}, '取消'),
+            h('button', {type: 'button', className: 'dpr-btn dpr-btn-danger', disabled: busy, onClick: () => { setConfirm(false); clear(); }}, '确认清理'))),
         error && h('div', {role: 'alert'}, error),
-        h('pre', {className: 'dpr-log' + (text ? '' : ' dpr-log-empty'), ref: logRef, tabIndex: 0, role: 'log', 'aria-label': '运行输出'},
+        h('pre', {className: 'dpr-log' + (text ? '' : ' dpr-log-empty'), ref: logRef, tabIndex: 0, role: 'log', 'aria-label': '运行输出',
+          onScroll: ({currentTarget: el}) => {
+            if (el.scrollHeight > el.clientHeight) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
+          }},
           text ? nodes : source?.text ? '没有匹配的日志。' : historyId ? (source || error ? '暂无输出。' : '正在读取历史日志…')
             : currentRun.status === 'running' ? '正在启动，等待输出…' : '点击「运行」后在这里查看实时输出。'));
     }
 
-    function ProjectRunPanel({sessionId, onClose, initialSelectedId, onSelect, onRun}) {
+    function ProjectRunPanel({sessionId, onClose, initialSelectedId, onSelect, onRun, navigation}) {
       const [configs, setConfigs] = useState([]);
       const [runs, setRuns] = useState({});
       const [compounds, setCompounds] = useState([]);
@@ -1193,16 +1200,37 @@ window.__ModuleLoader__.load({
       const [output, setOutput] = useState(null);
       const log = output && output.id === selectedId && output.sessionId === sessionId ? output : {text: ''};
       const polling = useRef(null);
-      const [showEnv, setShowEnv] = useState(false);
+      const [revealedId, setRevealedId] = useState(null);
       const [editing, setEditing] = useState(null);
       const [confirmDelete, setConfirmDelete] = useState(null);
       const selectedIdRef = useRef(initialSelectedId || null);
       const onSelectRef = useRef(onSelect);
       const onRunRef = useRef(onRun);
       const dialogRef = useRef(null);
+      const dirty = useRef(false);
+      const compoundDirty = useRef(false);
+      const canLeave = changed => !busy && (!changed || window.confirm('有未保存的更改，确定放弃吗？'));
+      const leave = (target = dirty) => {
+        if (!canLeave(target.current)) return false;
+        target.current = false;
+        return true;
+      };
+      const close = () => { if (canLeave(dirty.current || compoundDirty.current)) onClose(); };
+      const cancelEdit = () => { if (leave()) { setEditing(null); setError(''); } };
+      const viewLog = id => {
+        if (!leave()) return;
+        setSelectedId(id); setEditing(null); setConfirmDelete(null); setTab('configs');
+      };
+      useEffect(() => {
+        navigation.current = viewLog;
+        const escape = event => { if (event.key === 'Escape') close(); };
+        window.addEventListener('keydown', escape);
+        return () => { navigation.current = null; window.removeEventListener('keydown', escape); };
+      });
 
       useEffect(() => {
         selectedIdRef.current = selectedId;
+        setRevealedId(null);
         polling.current?.wake();
       }, [selectedId]);
       useEffect(() => { onSelectRef.current = onSelect; }, [onSelect]);
@@ -1300,8 +1328,7 @@ window.__ModuleLoader__.load({
           applyData(data);
           setCandidates(data.candidates || []);
           setWarnings(data.warnings || []);
-          setTab('import');
-          setEditing(null);
+          if (!dirty.current && !compoundDirty.current) setTab('import');
           setNotice(data.added && data.added.length
             ? `已自动生成 ${data.added.length} 条配置。查看扫描结果，或切换到「项目配置」运行。`
             : '扫描完成。没有需要自动保存的新配置。');
@@ -1310,7 +1337,7 @@ window.__ModuleLoader__.load({
       };
 
       const saveCandidate = async (candidate) => {
-        if (!sessionId || busy) return;
+        if (!sessionId || !canLeave(dirty.current)) return;
         setBusy(`save:${candidate.id}`);
         setError('');
         setNotice('');
@@ -1319,6 +1346,7 @@ window.__ModuleLoader__.load({
           await refresh();
           setCandidates(previous => previous.map(item => item.id === candidate.id ? {...item, saved: true} : item));
           setSelectedId(candidate.id);
+          dirty.current = false;
           setEditing(null);
           setTab('configs');
           setNotice(candidate.issues && candidate.issues.length
@@ -1393,6 +1421,7 @@ window.__ModuleLoader__.load({
           setBusy(`editor:${config.id}`);
           const saved = await rpc(sessionId, 'save', {config});
           await refresh();
+          dirty.current = false;
           setSelectedId(saved.config.id);
           setEditing(null);
           setTab('configs');
@@ -1427,7 +1456,7 @@ window.__ModuleLoader__.load({
         return h('form', {className: 'dpr-editor', onSubmit: saveEditor},
           h('div', {className: 'dpr-editor-head'},
             h('h3', null, e.isNew ? '新建启动配置' : '编辑启动配置'),
-            h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', onClick: () => { setEditing(null); setError(''); }}, '取消')),
+            h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', onClick: cancelEdit}, '取消')),
           h(Issues, {issues: e.issues, error: true}),
           h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '分组'),
             h('input', {className: 'dpr-input', value: e.group || '', maxLength: 80, onChange: update('group'), placeholder: '未分组'})),
@@ -1467,7 +1496,7 @@ window.__ModuleLoader__.load({
             h('span', null, '我已核对并处理以上识别问题；确认允许保存并运行此配置（清除问题列表）。')) : null,
           h('div', {className: 'dpr-form-actions'},
             h('span', {className: 'dpr-hint', style: {marginRight: 'auto'}}, hasIssues && !e.clearIssues ? '当前保存为草稿；处理识别问题后才能运行。' : '保存不会自动启动服务。'),
-            h('button', {type: 'button', className: 'dpr-btn', onClick: () => { setEditing(null); setError(''); }}, '取消'),
+            h('button', {type: 'button', className: 'dpr-btn', onClick: cancelEdit}, '取消'),
             h('button', {type: 'submit', className: 'dpr-btn dpr-btn-primary', disabled: busy === `editor:${e.id}`},
               busy === `editor:${e.id}` ? '保存中…' : (hasIssues && !e.clearIssues ? '保存草稿' : '保存配置'))));
       };
@@ -1527,12 +1556,16 @@ window.__ModuleLoader__.load({
           config.notes && config.notes.length ? h('div', {className: 'dpr-notes'}, config.notes.map((message, index) => h('div', {key: index}, message))) : null,
           h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动命令'),
             h('code', {className: 'dpr-code'}, commandLine(config))),
+          config.beforeRun && h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动前命令'),
+            h('code', {className: 'dpr-code'}, commandLine(config.beforeRun))),
+          config.envFile && h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '环境文件'),
+            h('code', {className: 'dpr-code'}, config.envFile)),
           h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '工作目录'),
             h('code', {className: 'dpr-code'}, config.cwd || '.')),
           rows.length ? h('div', {className: 'dpr-kv'}, rows.flatMap(([key, value], index) => [
             h('div', {key: `k-${index}`, className: 'dpr-kv-key'}, key),
             h('div', {key: `v-${index}`, className: 'dpr-kv-val'}, value)])) : null,
-          h(EnvBlock, {env: config.env, show: showEnv, onToggle: () => setShowEnv(v => !v)})),
+          h(EnvBlock, {env: config.env, show: revealedId === config.id, onToggle: () => setRevealedId(v => v === config.id ? null : config.id)})),
           h(LogDock, {key: `${sessionId}:${config.id}`, sessionId, id: config.id, log, currentRun, busy: !!busy,
             clear: () => act('clearHistory', config.id, '已清理历史日志。')}));
       };
@@ -1543,6 +1576,7 @@ window.__ModuleLoader__.load({
         setError('');
         try {
           const saved = await rpc(sessionId, 'saveCompound', {compound});
+          compoundDirty.current = false;
           setCompoundId(saved.compound.id);
           setDraft(null);
           await refresh();
@@ -1560,16 +1594,18 @@ window.__ModuleLoader__.load({
           used.add(name);
         }
         const nameOf = id => duplicates.has(names.get(id)) ? `${names.get(id)} (${id})` : names.get(id) || id;
-        const edit = value => { setDraft(value); setError(''); setNotice(''); setConfirmCompound(null); };
-        const add = () => edit({name: '', members: []});
-        const viewLog = id => { setSelectedId(id); setEditing(null); setConfirmDelete(null); setTab('configs'); };
+        const edit = value => {
+          if (!value && !leave(compoundDirty)) return;
+          setDraft(value); setError(''); setNotice(''); setConfirmCompound(null);
+        };
+        const add = () => { if (leave(compoundDirty)) edit({name: '', members: []}); };
         return h(React.Fragment, null,
           h('aside', {className: 'dpr-side'},
             h('div', {className: 'dpr-side-head'}, h('span', {className: 'dpr-side-title'}, '已保存组合'),
               h('button', {className: 'dpr-btn dpr-btn-small', disabled: !configs.length || !!busy, onClick: add}, '+ 新建')),
             h('div', {className: 'dpr-config-list'}, compounds.map(({id, name, members}) =>
               h('button', {key: id, className: 'dpr-config-item' + (!draft && selected.id === id ? ' dpr-active' : ''),
-                'aria-current': !draft && selected.id === id, disabled: !!busy, onClick: () => { edit(null); setCompoundId(id); }},
+                'aria-current': !draft && selected.id === id, disabled: !!busy, onClick: () => { if (leave(compoundDirty)) { setDraft(null); setCompoundId(id); setConfirmCompound(null); } }},
                 h('span', {className: 'dpr-config-name'}, name), h('span', {className: 'dpr-config-meta'},
                   h(Status, {status: compoundRuns[id]?.status}), `${members.length} 个服务`))))),
           h('section', {className: 'dpr-content dpr-content-scroll'}, draft
@@ -1578,7 +1614,7 @@ window.__ModuleLoader__.load({
               act, edit, viewLog, confirm: confirmCompound, setConfirm: setConfirmCompound})
             : h('div', {className: 'dpr-empty'}, h('strong', null, '还没有启动组合'),
               h('span', null, '组合可以并行或按依赖启动多个服务，不改变现有分组。'),
-              h('button', {className: 'dpr-btn dpr-btn-primary', disabled: !!busy || !sessionId, onClick: configs.length ? add : openNew},
+              h('button', {className: 'dpr-btn dpr-btn-primary', disabled: !!busy || !sessionId, onClick: configs.length ? add : () => { if (leave()) openNew(); }},
                 configs.length ? '新建组合' : '先新建项目配置'))));
       };
 
@@ -1591,8 +1627,9 @@ window.__ModuleLoader__.load({
           ? h('div', {className: 'dpr-empty'}, h('strong', null, '还没有扫描结果'), h('span', null, '点击右上角「扫描项目」，识别当前项目的 Spring Boot 启动类、IDEA 配置与 package.json 脚本。'))
           : candidates.map(candidate => h(CandidateCard, {key: candidate.id, candidate, sessionId, busy, onSave: saveCandidate})));
 
-      return h('div', {className: 'dpr-backdrop', role: 'presentation', onMouseDown: event => { if (event.target === event.currentTarget) onClose(); }},
+      return h('div', {className: 'dpr-backdrop', role: 'presentation', onMouseDown: event => { if (event.target === event.currentTarget) close(); }},
         h('div', {className: 'dpr-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': '项目运行配置', tabIndex: -1, ref: dialogRef,
+          onChangeCapture: event => { if (event.target.closest('form')) (tab === 'compounds' ? compoundDirty : dirty).current = true; },
           onMouseDown: event => event.stopPropagation()},
           h('div', {className: 'dpr-head'},
             h('div', {className: 'dpr-head-title'},
@@ -1600,7 +1637,7 @@ window.__ModuleLoader__.load({
               h('span', {className: 'dpr-sub'}, '当前项目 · 本机执行')),
             h('div', {className: 'dpr-head-actions'},
               h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: scanning || !!busy || !sessionId, onClick: scan}, scanning ? '扫描中…' : '扫描项目'),
-              h('button', {type: 'button', className: 'dpr-icon-btn', 'aria-label': '关闭运行配置', title: '关闭', onClick: onClose}, '×'))),
+              h('button', {type: 'button', className: 'dpr-icon-btn', 'aria-label': '关闭运行配置', title: '关闭', onClick: close}, '×'))),
           error ? h('div', {className: 'dpr-banner dpr-banner-error', role: 'alert', style: {margin: '10px 20px 0'}},
             h('span', null, error), h('button', {type: 'button', className: 'dpr-banner-close', 'aria-label': '关闭错误', onClick: () => setError('')}, '×')) : null,
           notice ? h('div', {className: 'dpr-banner dpr-banner-notice', role: 'status', style: {margin: '10px 20px 0'}},
@@ -1616,14 +1653,14 @@ window.__ModuleLoader__.load({
             h('aside', {className: 'dpr-side'},
               h('div', {className: 'dpr-side-head'},
                 h('span', {className: 'dpr-side-title'}, '已保存配置'),
-                h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: !sessionId || !!busy, onClick: openNew}, '+ 新建')),
+                h('button', {type: 'button', className: 'dpr-btn dpr-btn-small', disabled: !sessionId || !!busy, onClick: () => { if (leave()) openNew(); }}, '+ 新建')),
               h('div', {className: 'dpr-config-list'},
                 configs.length === 0 ? h('div', {className: 'dpr-side-empty'}, loading ? '正在读取…' : '还没有配置。扫描项目或手动新建。') :
                   grouped(configs, config => {
                     const itemRun = runs[config.id] || {status: 'idle'};
                     return h('button', {key: config.id, type: 'button', className: 'dpr-config-item' + (config.id === selectedId && tab === 'configs' && !editing ? ' dpr-active' : ''),
                       'aria-current': config.id === selectedId ? 'true' : undefined,
-                      onClick: () => { setSelectedId(config.id); setTab('configs'); setEditing(null); setConfirmDelete(null); }},
+                      onClick: () => viewLog(config.id)},
                       h('span', {className: 'dpr-config-name'}, config.name),
                       h('span', {className: 'dpr-config-meta'},
                         h(Status, {status: serviceStatus(itemRun)}),
@@ -1635,8 +1672,14 @@ window.__ModuleLoader__.load({
     }
 
     function ProjectRunTrigger(props) {
-      const portalFactory = typeof props.useDocumentPortal === 'function' ? props.useDocumentPortal() : null;
       const sessionId = props.sessionId || (props.session && props.session.id) || null;
+      return h(SessionToolbar, {...props, sessionId, key: sessionId});
+    }
+
+    function SessionToolbar(props) {
+      const portalFactory = typeof props.useDocumentPortal === 'function' ? props.useDocumentPortal() : null;
+      const sessionId = props.sessionId;
+      const navigation = useRef(null);
       const [configs, setConfigs] = useState([]);
       const [runs, setRuns] = useState({});
       const [selectedId, setSelectedId] = useState(null);
@@ -1693,6 +1736,7 @@ window.__ModuleLoader__.load({
       }, [rememberRecent]);
 
       const openPanel = useCallback((id) => {
+        if (navigation.current && id) { navigation.current(id); return; }
         setPanelSelected(id || selectedIdRef.current || null);
         setPanelOpen(true);
         setMenuOpen(false);
@@ -1744,11 +1788,10 @@ window.__ModuleLoader__.load({
       }, [menuOpen]);
 
       useEffect(() => {
-        if (!menuOpen && !panelOpen) return undefined;
+        if (!menuOpen) return undefined;
         const onKey = event => {
           if (event.key !== 'Escape') return;
-          if (menuOpen) setMenuOpen(false);
-          else setPanelOpen(false);
+          setMenuOpen(false);
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
@@ -1773,6 +1816,7 @@ window.__ModuleLoader__.load({
         setBusy(`run:${id}`);
         try {
           await rpc(sessionId, 'start', {id});
+          if (sessionRef.current !== sessionId) return;
           rememberRecent(id);
           await refresh();
           setToast({type: 'notice', text: `已启动：${config.name}`, configId: id});
@@ -1857,7 +1901,7 @@ window.__ModuleLoader__.load({
               h('button', {type: 'button', className: 'dpr-menu-action', onClick: () => openPanel(selectedId)}, '编辑配置…')))) : null;
 
       const panelNode = panelOpen ? h(ProjectRunPanel, {
-        key: sessionId, sessionId, initialSelectedId: panelSelected,
+        key: sessionId, sessionId, navigation, initialSelectedId: panelSelected,
         onClose: () => setPanelOpen(false),
         onSelect: handlePanelSelect,
         onRun: rememberRecent,

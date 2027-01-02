@@ -38,6 +38,7 @@
     "spring.js",
     "idea.js",
     "runner.js",
+    "windows.js",
     "ports.js",
     "readiness.js",
     "compound.js",

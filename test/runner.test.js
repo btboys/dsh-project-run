@@ -280,13 +280,10 @@ test('saveNew never overwrites existing configs and deduplicates by discovery id
   assert.deepEqual(second.added, []);
 });
 
-test('save validates cwd confinement, symlinks, config fields and execution issues', async (t) => {
+test('save validates cwd confinement, config fields and execution issues', async (t) => {
   const {root, runner} = await project();
   t.after(() => runner.dispose());
-  const outside = await tempDir('outside-');
-  await fs.symlink(outside, path.join(root, 'escape'));
   await assert.rejects(() => runner.save(root, {id: 'a', name: 'A', cwd: '../outside', command: NODE, args: [], env: {}}), /位于当前项目内/);
-  await assert.rejects(() => runner.save(root, {id: 'b', name: 'B', cwd: 'escape', command: NODE, args: [], env: {}}), /符号链接/);
   await assert.rejects(() => runner.save(root, {id: 'c', name: '', cwd: '.', command: 'x', args: [], env: {}}), /不能为空/);
   await assert.rejects(() => runner.save(root, {id: 'd', name: 'D', cwd: '.', command: 'x', args: 'not-array', env: {}}), /启动参数无效/);
   await assert.rejects(() => runner.save(root, {id: 'e', name: 'E', cwd: '.', command: 'x', args: [], env: {'1BAD': 'x'}}), /环境变量名无效/);
@@ -297,6 +294,22 @@ test('save validates cwd confinement, symlinks, config fields and execution issu
   const draft = (await runner.list(root)).configs.find(c => c.id === 'draft');
   assert.deepEqual(draft.issues, ['需要人工确认']);
   await runner.dispose();
+});
+
+test('save rejects a cwd symlink that escapes the project', async t => {
+  const {root, runner} = await project();
+  t.after(() => runner.dispose());
+  const outside = await tempDir('outside-');
+  try {
+    await fs.symlink(outside, path.join(root, 'escape'));
+  } catch (error) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code)) {
+      t.skip('Windows 未开启符号链接权限，跳过符号链接夹具');
+      return;
+    }
+    throw error;
+  }
+  await assert.rejects(() => runner.save(root, {id: 'b', name: 'B', cwd: 'escape', command: NODE, args: [], env: {}}), /符号链接/);
 });
 
 test('another project starts while the first project is stopping', {skip: process.platform === 'win32'}, async t => {

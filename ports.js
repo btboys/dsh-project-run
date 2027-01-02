@@ -156,8 +156,9 @@ async function listeners(port) {
 }
 
 async function windowsParents() {
+  // PowerShell cold start can exceed the default 3s lookup timeout.
   const text = await run('powershell.exe', ['-NoProfile', '-Command',
-    "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }"]);
+    "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }"], 20000);
   return parseParents(text);
 }
 

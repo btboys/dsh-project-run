@@ -3,25 +3,83 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {tempDir, writeFiles, JAVA_APP, KOTLIN_APP, POM} = require('./helpers');
-const {discoverSpring, commandFor, analyzeSource} = require('../spring');
+const {discoverSpring, commandFor, analyzeSource, settingsIncludes} = require('../spring');
+
+test('task paths ignore commented settings and resolve Groovy and Kotlin root aliases', () => {
+  for (const expr of ["new File(rootDir, 'modules/api')", 'File(settingsDir, "modules/api")',
+    "new File(rootProject.projectDir, 'modules/api')", "file('modules/api')"]) {
+    assert.deepEqual(settingsIncludes(`// include ':old'
+      /* include ':legacy' */ include(":api")
+      project(":api").projectDir = ${expr}
+      // project(':api').projectDir = file('old')`), [{dir: 'modules/api', gradlePath: ':api'}]);
+  }
+});
+
+test('Kotlin JVM file name survives a long import list', () => {
+  const source = `@file:JvmName("Launcher")\npackage demo\n${'import kotlin.collections.*\n'.repeat(20)}
+    @SpringBootApplication class Demo\nfun main() { runApplication<Demo>() }`;
+  assert.equal(analyzeSource(source, 'Demo.kt').mainClass, 'demo.Launcher');
+});
+
+test('only Spring Boot Gradle scopes select an explicit main, with one issue for dynamic values', async () => {
+  const root = await tempDir();
+  const other = `tasks.register('tool', JavaExec) { mainClass = 'demo.Tool' }`;
+  const app = 'src/main/java/demo/App.java';
+  for (const scope of ['', 'springBoot', 'tasks.named<BootRun>("bootRun")', 'bootRun']) {
+    const boot = scope ? `${scope} { mainClass.set("demo.App") }` : '';
+    await writeFiles(root, {'build.gradle': `${other}\n${boot}`, [app]: JAVA_APP('demo', 'App')});
+    const [candidate] = await discoverSpring(root, ['build.gradle', app]);
+    assert.equal(candidate.metadata.mainClass, 'demo.App');
+    assert.equal(candidate.metadata.evidence, scope ? 'build descriptor' : 'source');
+    assert.deepEqual(candidate.issues, []);
+  }
+  await writeFiles(root, {'build.gradle': 'springBoot { mainClass.set(project.property("app")) }'});
+  const [dynamic] = await discoverSpring(root, ['build.gradle']);
+  assert.equal(dynamic.issues.length, 1);
+});
+
+test('nested example sources do not turn a single root entry into a multiple choice', async () => {
+  const root = await tempDir();
+  const files = {'pom.xml': POM, 'src/main/java/demo/App.java': JAVA_APP('demo', 'App'),
+    'examples/demo/src/main/java/demo/Other.java': JAVA_APP('demo', 'Other')};
+  await writeFiles(root, files);
+  const warnings = [];
+  const candidates = await discoverSpring(root, Object.keys(files), warnings);
+  assert.deepEqual(candidates.map(c => c.metadata.mainClass), ['demo.App']);
+  assert.ok(!candidates[0].requiresSelection);
+  assert.match(warnings.join(' '), /examples\/demo/);
+});
+
+test('commandFor selects the native wrapper by platform, or falls back to PATH', () => {
+  const files = ['mvnw', 'mvnw.cmd', 'gradlew', 'gradlew.bat'];
+  for (const [tool, posix, windows, fallback] of [['maven', 'mvnw', 'mvnw.cmd', 'mvn'], ['gradle', 'gradlew', 'gradlew.bat', 'gradle']]) {
+    const base = {root: '/project', moduleDir: 'app', tool, files, mainClass: 'demo.App'};
+    assert.equal(commandFor({...base, platform: 'win32'}).command, `../${windows}`);
+    assert.equal(commandFor({...base, platform: 'linux'}).command, `../${posix}`);
+    assert.equal(commandFor({...base, platform: 'win32', files: [posix]}).command, fallback);
+  }
+});
+
+const mvnw = process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw';
+const gradlew = process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
 
 test('Maven multi-module source is auto-configured with the root wrapper', async () => {
   const root = await tempDir();
   await writeFiles(root, {
     'pom.xml': '<project><artifactId>parent</artifactId></project>',
-    'mvnw': '#!/bin/sh\n',
+    [mvnw]: '#!/bin/sh\n',
     'app/pom.xml': POM,
     'app/src/main/java/com/example/order/OrderApplication.java': JAVA_APP('com.example.order', 'OrderApplication'),
   });
   const warnings = [];
-  const files = ['mvnw', 'pom.xml', 'app/pom.xml', 'app/src/main/java/com/example/order/OrderApplication.java'];
+  const files = [mvnw, 'pom.xml', 'app/pom.xml', 'app/src/main/java/com/example/order/OrderApplication.java'];
   const candidates = await discoverSpring(root, files, warnings);
   assert.equal(candidates.length, 1);
   const [candidate] = candidates;
   assert.equal(candidate.kind, 'spring');
   assert.equal(candidate.name, 'app · OrderApplication');
   assert.equal(candidate.cwd, 'app');
-  assert.equal(candidate.command, '../mvnw');
+  assert.equal(candidate.command, `../${mvnw}`);
   assert.deepEqual(candidate.args, ['-f', 'pom.xml', '-Dspring-boot.run.main-class=com.example.order.OrderApplication', 'spring-boot:run']);
   assert.deepEqual(candidate.issues, []);
   assert.equal(candidate.metadata.tool, 'maven');
@@ -34,18 +92,18 @@ test('Gradle multi-module Kotlin top-level main uses bootRun and JVM file class'
   await writeFiles(root, {
     'settings.gradle': "rootProject.name = 'demo'\ninclude ':api'\n",
     'build.gradle': "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
-    'gradlew': '#!/bin/sh\n',
+    [gradlew]: '#!/bin/sh\n',
     'api/build.gradle': "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
     'api/src/main/kotlin/com/example/ApiApplication.kt': KOTLIN_APP('com.example', 'ApiApplication'),
   });
-  const files = ['settings.gradle', 'build.gradle', 'gradlew', 'api/build.gradle', 'api/src/main/kotlin/com/example/ApiApplication.kt'];
+  const files = ['settings.gradle', 'build.gradle', gradlew, 'api/build.gradle', 'api/src/main/kotlin/com/example/ApiApplication.kt'];
   const candidates = await discoverSpring(root, files, []);
   assert.equal(candidates.length, 1);
   const [candidate] = candidates;
   assert.equal(candidate.name, 'api · ApiApplicationKt');
   assert.ok(!candidate.name.includes('com.example'));
   assert.equal(candidate.cwd, '.');
-  assert.equal(candidate.command, './gradlew');
+  assert.equal(candidate.command, `./${gradlew}`);
   assert.ok(candidate.args.includes(':api:bootRun'));
   assert.ok(!candidate.args.some(arg => arg.startsWith('-Pspring-boot.run')));
   assert.equal(candidate.metadata.tool, 'gradle');
@@ -56,11 +114,11 @@ test('Gradle projectDir override maps module to declared task path', async () =>
   const root = await tempDir();
   await writeFiles(root, {
     'settings.gradle': "include ':app'\nproject(':app').projectDir = file('modules/app')\n",
-    'gradlew': '#!/bin/sh\n',
+    [gradlew]: '#!/bin/sh\n',
     'modules/app/build.gradle': "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
     'modules/app/src/main/java/com/example/App.java': JAVA_APP('com.example', 'App'),
   });
-  const files = ['settings.gradle', 'gradlew', 'modules/app/build.gradle',
+  const files = ['settings.gradle', gradlew, 'modules/app/build.gradle',
     'modules/app/src/main/java/com/example/App.java'];
   const candidates = await discoverSpring(root, files, []);
   assert.equal(candidates.length, 1);
@@ -68,7 +126,7 @@ test('Gradle projectDir override maps module to declared task path', async () =>
   assert.equal(candidates[0].metadata.modulePath, ':app');
   assert.ok(candidates[0].args.includes(':app:bootRun'));
   assert.equal(candidates[0].cwd, '.');
-  assert.equal(candidates[0].command, './gradlew');
+  assert.equal(candidates[0].command, `./${gradlew}`);
   assert.deepEqual(candidates[0].issues, []);
 });
 
@@ -156,10 +214,10 @@ test('Gradle module included by settings without its own build file is resolved'
   const root = await tempDir();
   await writeFiles(root, {
     'settings.gradle.kts': 'include(":service:web")',
-    'gradlew': '#!/bin/sh\n',
+    [gradlew]: '#!/bin/sh\n',
     'service/web/src/main/java/com/example/Web.java': JAVA_APP('com.example', 'Web'),
   });
-  const files = ['settings.gradle.kts', 'gradlew', 'service/web/src/main/java/com/example/Web.java'];
+  const files = ['settings.gradle.kts', gradlew, 'service/web/src/main/java/com/example/Web.java'];
   const candidates = await discoverSpring(root, files, []);
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].metadata.moduleDir, 'service/web');
@@ -183,12 +241,12 @@ test('multiple executable entries in one module are marked for selection', async
 });
 
 test('commandFor maps IDEA options to Maven properties and Gradle --args', () => {
-  const base = {root: '/tmp/project', files: ['pom.xml', 'mvnw', 'build.gradle', 'gradlew', 'app/pom.xml', 'app/build.gradle'],
+  const base = {root: '/tmp/project', files: ['pom.xml', mvnw, 'build.gradle', gradlew, 'app/pom.xml', 'app/build.gradle'],
     moduleDir: 'app', mainClass: 'com.example.App', jvmOptions: '-Xmx256m -Dfoo=bar',
     programArgs: '--server.port=9090 --name="hello world"', profiles: 'dev,local', env: {A: '1'}};
   const maven = commandFor({...base, tool: 'maven'});
   assert.equal(maven.cwd, 'app');
-  assert.equal(maven.command, '../mvnw');
+  assert.equal(maven.command, `../${mvnw}`);
   assert.ok(maven.args.includes('-Dspring-boot.run.jvmArguments=-Xmx256m -Dfoo=bar'));
   assert.ok(maven.args.includes('-Dspring-boot.run.arguments=--server.port=9090 --name="hello world"'));
   assert.equal(maven.env.SPRING_PROFILES_ACTIVE, 'dev,local');
@@ -196,7 +254,7 @@ test('commandFor maps IDEA options to Maven properties and Gradle --args', () =>
 
   const gradle = commandFor({...base, jvmOptions: '', tool: 'gradle', settingsRoot: '.', modulePath: ':app'});
   assert.equal(gradle.cwd, '.');
-  assert.equal(gradle.command, './gradlew');
+  assert.equal(gradle.command, `./${gradlew}`);
   assert.ok(gradle.args.includes(':app:bootRun'));
   assert.ok(gradle.args.includes('--args=--server.port=9090 --name="hello world"'));
   assert.ok(!gradle.args.some(arg => arg.startsWith('-Pspring-boot.run')));

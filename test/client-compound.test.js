@@ -13,7 +13,7 @@ const {ReadinessFields, serviceStatus, CompoundEditor, CompoundDetails} = new Fu
 const stateless = source.slice(source.indexOf('const h = React.createElement'), source.indexOf('function ProjectRunPanel'));
 const editorCode = source.slice(source.indexOf('const renderEditor = () => {'), source.indexOf('const renderConfig = () => {'));
 function renderEditorFor(editing) {
-  const renderEditor = new Function('React', 'editing', 'busy', 'saveEditor', 'setEditing', 'setError',
+  const renderEditor = new Function('React', 'editing', 'busy', 'saveEditor', 'setEditing', 'setError', 'cancelEdit',
     stateless + editorCode + 'return renderEditor;')({createElement}, editing, '', () => {}, () => {}, () => {});
   return renderEditor();
 }

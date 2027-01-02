@@ -89,3 +89,19 @@ test('rejects invalid files and keeps running process on failed restart prefligh
   await assert.rejects(call('restart'), /环境文件/);
   assert.equal((await call('log')).pid, pid);
 });
+
+test('restart rejects missing or non-executable preparation files before stopping the old service', async t => {
+  const {root, call} = await fixture(t);
+  const live = {...config, ...node('setInterval(()=>{},1000)')};
+  await call('save', {config: live});
+  const {pid} = await call('start');
+  await writeFiles(root, {'tasks/plain': 'not executable'});
+  const commands = ['./tasks/missing', './tasks'];
+  if (process.platform !== 'win32') commands.push('./tasks/plain');
+  for (const command of commands) {
+    await call('save', {config: {...live, beforeRun: {command}}});
+    await assert.rejects(call('restart'), /启动文件不可用/);
+    assert.equal((await call('log')).pid, pid);
+    process.kill(pid, 0);
+  }
+});

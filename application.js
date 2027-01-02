@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const {isDeepStrictEqual} = require('node:util');
 const path = require('node:path');
 const {createRunner, matchExisting} = require('./runner');
 const {collectFiles, discoverFrontend} = require('./discovery');
@@ -99,6 +100,12 @@ function createApplication(storageDir) {
       catch (error) { warnings.push(`无法更新配置名称 ${config.id}：${error.message}`); }
     }
     const snapshot = await list(realRoot);
+    for (const candidate of idea) {
+      const saved = snapshot.configs.find(item => matchExisting(candidate, [item]));
+      if (saved && ['command', 'args', 'cwd', 'env', 'issues'].some(key => !isDeepStrictEqual(saved[key], candidate[key]))) {
+        warnings.push(`IDEA 配置「${candidate.name}」与本地设置不同，已保留本地配置。请核对后手动更新。`);
+      }
+    }
     return {
       ...snapshot,
       candidates: candidates.map(candidate => ({...candidate, saved: matchExisting(candidate, snapshot.configs)})),

@@ -31,9 +31,9 @@ function springName(label, mainClass, duplicateSimple) {
   return `${label} · ${duplicateSimple ? mainClass : simple}`;
 }
 
-async function readSmall(root, rel, warnings, limit = MAX_FILE) {
+async function readSmall(root, rel) {
   const target = path.join(root, rel);
-  if ((await fs.stat(target)).size > limit) throw new Error('文件超过大小上限');
+  if ((await fs.stat(target)).size > MAX_FILE) throw new Error('文件超过大小上限');
   return fs.readFile(target, 'utf8');
 }
 
@@ -110,8 +110,7 @@ function kotlinMainClass(source, file) {
     const depth = braceDepthAt(source, match.index);
     const pkg = packageOf(source);
     if (depth === 0) {
-      const before = source.slice(Math.max(0, match.index - 200), match.index);
-      const jvmName = /@(?:file:)?JvmName\(\s*"([A-Za-z_]\w*)"\s*\)/.exec(before);
+      const jvmName = /^\s*@file:\s*(?:kotlin\.jvm\.)?JvmName\(\s*"([A-Za-z_]\w*)"\s*\)/m.exec(source.slice(0, match.index));
       const base = path.posix.basename(file, '.kt').replace(/[^A-Za-z0-9_]/g, '_');
       const name = jvmName ? jvmName[1] : `${base}Kt`;
       return {mainClass: pkg ? `${pkg}.${name}` : name, unsupported: false};
@@ -145,9 +144,11 @@ function parseQuotedList(source) {
 }
 
 function settingsIncludes(source) {
+  source = stripComments(source);
   const overrides = new Map();
-  const overrideRegex = /\bproject\s*\(\s*['"](:[^'"]+)['"]\s*\)\s*\.projectDir\s*=\s*(?:file\s*\(\s*(?:settingsDir\s*,\s*)?|new\s+File\s*\(\s*settingsDir\s*,\s*)?['"]([^'"]+)['"]/g;
+  const overrideRegex = /\bproject\s*\(\s*['"](:[^'"]+)['"]\s*\)\s*\.projectDir\s*=\s*(?:(?:new\s+)?[Ff]ile\s*\(\s*(?:(?:settingsDir|rootDir|rootProject\.projectDir)\s*,\s*)?)?['"]([^'"]+)['"]/g;
   for (const match of source.matchAll(overrideRegex)) {
+    if (match[2].includes('$') || path.win32.isAbsolute(match[2])) continue;
     const dir = path.posix.normalize(match[2].replace(/\\/g, '/').replace(/^\.\//, ''));
     if (dir && !dir.startsWith('/') && !dir.split('/').includes('..')) overrides.set(match[1], dir);
   }
@@ -171,7 +172,7 @@ async function readMavenProperties(root, pomDirs, moduleDir, warnings) {
     if (!pomDirs.has(dir)) continue;
     const file = dir === '.' ? 'pom.xml' : `${dir}/pom.xml`;
     let tree;
-    try { tree = parseXml(await readSmall(root, file, warnings)); }
+    try { tree = parseXml(await readSmall(root, file)); }
     catch (error) { warnings.push(`无法解析 ${file}：${error.message}`); continue; }
     const props = child(tree, 'project') && child(child(tree, 'project'), 'properties');
     for (const prop of props ? props.children : []) {
@@ -198,17 +199,24 @@ async function readMavenProperties(root, pomDirs, moduleDir, warnings) {
 
 function readGradleMainClass(source) {
   const stripped = stripComments(source);
-  const match = /\bmainClass\s*(?:=\s*|\.set\s*\(\s*)['"]([A-Za-z_$][\w.$]*)['"]/.exec(stripped);
-  if (match) return {mainClass: match[1], issue: null};
-  if (/\bmainClass\b/.test(stripped)) {
-    return {mainClass: null, issue: 'Gradle 中的 mainClass 声明无法静态解析，请手动填写启动类。'};
+  // Track block ownership without treating braces or task declarations in strings as code.
+  const scopes = [];
+  const tokens = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:springBoot|bootRun|bootJar|bootWar|named(?:<\w+>)?\s*\(\s*['"]boot(?:Run|Jar|War)['"]\s*\))\s*(?:\{|\.\s*mainClass\b)|[{}]|\bmainClass\b/g;
+  for (const {0: token, index} of stripped.matchAll(tokens)) {
+    if (token === '}') scopes.pop();
+    else if (token.endsWith('{')) scopes.push(token !== '{');
+    else if (token.endsWith('mainClass') && (token !== 'mainClass' || scopes.at(-1))) {
+      const value = /^\s*(?:=\s*|\.set\s*\(\s*)['"]([A-Za-z_][\w.]*)['"]/.exec(stripped.slice(index + token.length));
+      if (value) return {mainClass: value[1], issue: null};
+      return {mainClass: null, issue: 'Gradle 中的 mainClass 声明无法静态解析，请手动填写启动类。'};
+    }
   }
   return {mainClass: null, issue: null};
 }
 
 function commandFor(options) {
   const {root, files, tool, moduleDir, mainClass, jvmOptions = '', programArgs = '',
-    profiles = '', env = {}, cwdOverride} = options;
+    profiles = '', env = {}, cwdOverride, platform = process.platform} = options;
   const fileSet = new Set(files);
   const cwd = cwdOverride || (tool === 'gradle' ? (options.settingsRoot || moduleDir) : moduleDir);
   const cwdAbs = path.join(root, cwd);
@@ -234,7 +242,7 @@ function commandFor(options) {
     if (jvmOptions.trim()) args.push(`-Dspring-boot.run.jvmArguments=${jvmOptions.trim()}`);
     if (programArgs.trim()) args.push(`-Dspring-boot.run.arguments=${programArgs.trim()}`);
     args.push('spring-boot:run');
-    const wrapperAbs = wrapper('mvnw');
+    const wrapperAbs = wrapper(platform === 'win32' ? 'mvnw.cmd' : 'mvnw');
     return {cwd, command: wrapperAbs ? relativeCommand(wrapperAbs) : 'mvn', args, env: resolvedEnv};
   }
   if (tool === 'gradle') {
@@ -249,7 +257,7 @@ function commandFor(options) {
     if (settingsAbs !== cwdAbs) args.push('-p', portablePath(settingsAbs));
     args.push('--console=plain', task);
     if (programArgs.trim()) args.push(`--args=${programArgs.trim()}`);
-    const wrapperAbs = wrapper('gradlew');
+    const wrapperAbs = wrapper(platform === 'win32' ? 'gradlew.bat' : 'gradlew');
     return {cwd, command: wrapperAbs ? relativeCommand(wrapperAbs) : 'gradle', args, env: resolvedEnv};
   }
   throw new Error(`Unsupported build tool: ${tool}`);
@@ -258,7 +266,7 @@ function commandFor(options) {
 async function discoverSpring(root, files, warnings = []) {
   const fileSet = new Set(files);
   const pomDirs = new Set(), gradleBuildDirs = new Set(), settingsDirs = new Set();
-  const included = new Map(), includedBySettings = new Map();
+  const included = new Map();
 
   for (const file of files) {
     const dir = path.posix.dirname(file), name = path.posix.basename(file);
@@ -272,14 +280,12 @@ async function discoverSpring(root, files, warnings = []) {
       const file = settingsDir === '.' ? name : `${settingsDir}/${name}`;
       if (!fileSet.has(file)) continue;
       let source;
-      try { source = await readSmall(root, file, warnings); }
+      try { source = await readSmall(root, file); }
       catch (error) { warnings.push(`无法读取 ${file}：${error.message}`); continue; }
       for (const item of settingsIncludes(source)) {
         const dir = posix(path.posix.normalize(path.posix.join(settingsDir, item.dir)));
         if (dir.startsWith('../')) continue;
         if (!included.has(dir)) included.set(dir, {settingsRoot: settingsDir, gradlePath: item.gradlePath});
-        if (!includedBySettings.has(settingsDir)) includedBySettings.set(settingsDir, new Set());
-        includedBySettings.get(settingsDir).add(dir);
       }
     }
   }
@@ -303,13 +309,9 @@ async function discoverSpring(root, files, warnings = []) {
     } else if (tools.length > 1) {
       info = {tool: 'ambiguous', moduleDir: dir, issues: [`目录 ${dir} 同时存在 Maven 与 Gradle 构建描述，无法自动识别构建工具。`]};
     } else if (tools[0] === 'maven') {
-      if (!pomDirs.has(dir)) {
-        info = {tool: 'maven', moduleDir: dir, issues: [`目录 ${dir} 未找到 pom.xml。`]};
-      } else {
-        info = {tool: 'maven', moduleDir: dir, issues: []};
-        try { info.explicit = await readMavenProperties(root, pomDirs, dir, warnings); }
-        catch (error) { info.issues.push(`无法解析 Maven 配置：${error.message}`); }
-      }
+      info = {tool: 'maven', moduleDir: dir, issues: []};
+      try { info.explicit = await readMavenProperties(root, pomDirs, dir, warnings); }
+      catch (error) { info.issues.push(`无法解析 Maven 配置：${error.message}`); }
     } else {
       let settingsRoot = null;
       for (let at = dir; at !== null; at = parentDir(at)) {
@@ -333,7 +335,7 @@ async function discoverSpring(root, files, warnings = []) {
         : (dir === '.' ? 'build.gradle' : `${dir}/build.gradle`);
       if (fileSet.has(buildFile)) {
         try {
-          const explicit = readGradleMainClass(await readSmall(root, buildFile, warnings));
+          const explicit = readGradleMainClass(await readSmall(root, buildFile));
           info.explicit = explicit;
           if (explicit.issue) info.issues.push(`${buildFile}：${explicit.issue}`);
         } catch (error) { info.issues.push(`无法读取 ${buildFile}：${error.message}`); }
@@ -361,7 +363,7 @@ async function discoverSpring(root, files, warnings = []) {
     }
     parsedSources++;
     let source;
-    try { source = await readSmall(root, file, warnings); }
+    try { source = await readSmall(root, file); }
     catch (error) { warnings.push(`无法读取 ${file}：${error.message}`); continue; }
     const found = analyzeSource(source, file);
     if (found.unsupported && !found.mainClass) {
@@ -375,6 +377,11 @@ async function discoverSpring(root, files, warnings = []) {
       excludedSpringFiles.get('__none__').push({mainClass: found.mainClass, file});
       continue;
     }
+    const relative = path.posix.relative(dir, file);
+    if (!relative.startsWith('src/main/')) {
+      warnings.push(`${file} 不在模块 ${dir} 的默认源码目录中，请核对自定义源码目录并手动配置。`);
+      continue;
+    }
     if (!sourceMains.has(dir)) sourceMains.set(dir, []);
     sourceMains.get(dir).push({mainClass: found.mainClass, file});
   }
@@ -384,10 +391,7 @@ async function discoverSpring(root, files, warnings = []) {
     const label = moduleLabel(root, info.moduleDir);
     const issues = [...info.issues];
     if (explicit && explicit.issue) issues.push(explicit.issue);
-    if (explicit && !explicit.issue && sourceList.length > 0 && !sourceList.some(s => s.mainClass === explicit.mainClass)) {
-      issues.push(`声明的启动类 ${explicit.mainClass} 未在模块生产源码中找到可执行 main 入口。`);
-    }
-    if (explicit && !explicit.issue && sourceList.length === 0) {
+    if (explicit && !explicit.issue && !sourceList.some(s => s.mainClass === explicit.mainClass)) {
       issues.push(`声明的启动类 ${explicit.mainClass} 未在模块生产源码中找到可执行 main 入口。`);
     }
     if (info.tool === 'gradle' && !explicit && issues.length === 0 &&
@@ -427,7 +431,7 @@ async function discoverSpring(root, files, warnings = []) {
     }
     const unique = [...new Map(sources.map(s => [s.mainClass, s])).values()];
     if (unique.length === 0) {
-      if (info.explicit && info.explicit.issue) add(info, null, info.explicit, sources);
+      if (info.explicit?.issue) add(info, null, null, sources);
       continue;
     }
     const simpleCounts = new Map();
