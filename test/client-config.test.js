@@ -30,20 +30,20 @@ test('dirty editors guard close and log navigation until discard is accepted', (
   assert.equal(closed, false);
 });
 
-async function panel({refresh: refreshImpl} = {}) {
+async function panel({refresh: refreshImpl, worktrees = []} = {}) {
   const root = await tempDir(), storage = await tempDir();
   const runner = createRunner(storage);
-  const handlers = source.slice(source.indexOf('const openNew ='), source.indexOf('const removeSelected ='));
+  const handlers = source.slice(source.indexOf('const loadWorktrees ='), source.indexOf('const removeSelected ='));
   const noop = () => {};
   const editor = new Function('rpc', 'noop', 'refreshImpl', helpers + `
     let editing, selected, busy = '';
     const dirty = {current: false};
     const sessionId = 's', setNotice = noop, setConfirmDelete = noop, refresh = refreshImpl || noop, setTab = noop,
       setError = e => { if (e) throw Error(e); }, setBusy = b => busy = b,
-      setEditing = e => editing = e, setSelectedId = id => selected = id;
+      setEditing = e => editing = typeof e === 'function' ? e(editing) : e, setSelectedId = id => selected = id;
     ${handlers}
     return {openEdit, openNew, saveEditor, draft: () => editing, selected: () => selected};
-  `)((_, op, {config}) => runner.save(root, config), noop, refreshImpl);
+  `)((_, op, args) => op === 'worktrees' ? Promise.resolve({worktrees}) : runner.save(root, args.config), noop, refreshImpl);
   return {...editor, save: async config => (await runner.save(root, config)).config,
     list: async () => (await createRunner(storage).list(root)).configs};
 }
@@ -63,6 +63,33 @@ test('editor saves and clears preparation without enabling it in copies', async 
   await ui.saveEditor();
   const [cleared] = await ui.list();
   assert.ok(!cleared.envFile && !cleared.beforeRun);
+});
+
+test('editor saves, copies and clears a manual launch root', async () => {
+  const ui = await panel();
+  const tree = await tempDir('worktree-');
+  ui.openEdit(await ui.save({name: 'demo', command: 'node'}));
+  Object.assign(ui.draft(), {root: tree});
+  await ui.saveEditor();
+  const [saved] = await ui.list();
+  assert.equal(saved.root, fs.realpathSync(tree));
+  ui.openEdit(saved, true);
+  assert.equal(ui.draft().root, fs.realpathSync(tree));
+  await ui.saveEditor();
+  assert.equal((await ui.list()).length, 2);
+  ui.openEdit(saved);
+  ui.draft().root = '';
+  await ui.saveEditor();
+  const cleared = (await ui.list()).find(item => item.id === saved.id);
+  assert.equal(cleared.root, undefined);
+});
+
+test('editor loads worktree suggestions for the launch root picker', async () => {
+  const tree = fs.realpathSync(await tempDir('worktree-'));
+  const ui = await panel({worktrees: [tree]});
+  ui.openEdit(await ui.save({name: 'demo', command: 'node'}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ui.draft().worktreeOptions, [tree]);
 });
 
 test('copy stays local until saved, drops secrets and scan identity, survives reload independently', async () => {

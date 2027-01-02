@@ -1,6 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const {setTimeout: delay} = require('node:timers/promises');
 const {tempDir, writeFiles} = require('./helpers');
 const {createApplication} = require('../application');
@@ -24,6 +26,34 @@ async function fixture(t) {
 
 const node = code => ({command: process.execPath, args: ['-e', code]});
 const config = {id: 'demo', name: 'demo', ...node('console.log("main", process.env.FILE_VALUE, process.env.MODE)')};
+
+test('both stages see the session checkout directory in PWD', {skip: process.platform === 'win32'}, async t => {
+  const {root, app, call, wait} = await fixture(t);
+  await writeFiles(root, {'module/marker': 'worktree'});
+  const probe = node(`console.log(process.cwd() === process.env.PWD && require('fs').readFileSync('marker', 'utf8'))`);
+  await call('save', {config: {...config, ...probe, cwd: 'module', beforeRun: probe}});
+  const tool = createProjectRunTool({workingDirectory: {get: () => root}}, app);
+  await tool.execute({action: 'start', id: 'demo'}, {agent: {session: {header: {cwd: process.cwd()}}}});
+  assert.match((await wait('exited')).text, /worktree[\s\S]*worktree/);
+});
+
+test('a config can run from a manually specified worktree root', {skip: process.platform === 'win32'}, async t => {
+  const {root, app, call, wait} = await fixture(t);
+  const tree = await tempDir('dsh-worktree-');
+  const realTree = await fs.realpath(tree);
+  await writeFiles(tree, {'module/marker': 'worktree', '.env': 'FILE_VALUE=from-tree'});
+  const probe = node(`console.log(process.cwd() === process.env.PWD, require('fs').readFileSync('marker', 'utf8'), process.env.FILE_VALUE)`);
+  const saved = await call('save', {config: {...config, ...probe, root: tree, cwd: 'module', envFile: '.env', beforeRun: probe}});
+  assert.equal(saved.config.root, realTree);
+  await call('start');
+  assert.match((await wait('exited')).text, /true worktree from-tree[\s\S]*true worktree from-tree/);
+  const partial = {...config, ...probe};
+  const relative = await call('save', {config: {...partial, root: path.relative(await fs.realpath(root), realTree)}});
+  assert.equal(relative.config.root, realTree);
+  await assert.rejects(() => call('save', {config: {...partial, root: 'missing-worktree'}}), /启动根目录不可用/);
+  const cleared = await call('save', {config: {...partial, root: null}});
+  assert.equal(cleared.config.root, undefined);
+});
 
 test('scan never prepares; both stages share the environment, tool and historical export mask values', async t => {
   const {root, app, call, wait} = await fixture(t);

@@ -3,9 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const {execFile} = require('node:child_process');
+const {promisify} = require('node:util');
 const path = require('node:path');
 const {tempDir, writeFiles, JAVA_APP, POM} = require('./helpers');
 const {createApplication} = require('../application');
+const execFileAsync = promisify(execFile);
 
 const NODE = process.execPath;
 const mvnw = process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw';
@@ -16,6 +19,24 @@ function ideaXml(vm, env = 'one') {
     <option name="VM_PARAMETERS" value="${vm}"/><envs><env name="MODE" value="${env}"/></envs>
   </configuration>`;
 }
+
+test('worktree suggestions list the project and linked git worktrees', {skip: process.platform === 'win32'}, async t => {
+  const root = await tempDir();
+  const linked = path.join(await tempDir(), 'feature-tree');
+  const app = createApplication(await tempDir());
+  t.after(() => app.dispose());
+  const git = (...args) => execFileAsync('git', ['-C', root, ...args], {windowsHide: true});
+  await git('init');
+  await writeFiles(root, {'README.md': 'probe'});
+  await git('add', 'README.md');
+  await git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init');
+  await git('worktree', 'add', linked, '-b', 'feature-tree');
+  const expected = [await fs.realpath(root), await fs.realpath(linked)].sort();
+  const result = await app.dispatch(root, {op: 'worktrees'});
+  assert.deepEqual([...result.worktrees].sort(), expected);
+  const plain = await tempDir();
+  assert.deepEqual((await app.dispatch(plain, {op: 'worktrees'})).worktrees, [await fs.realpath(plain)]);
+});
 
 test('IDEA moves and option edits preserve existing imports, including renamed legacy IDs', async t => {
   const root = await tempDir();

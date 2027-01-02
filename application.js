@@ -1,7 +1,8 @@
 'use strict';
 
 const fs = require('node:fs/promises');
-const {isDeepStrictEqual} = require('node:util');
+const {execFile} = require('node:child_process');
+const {isDeepStrictEqual, promisify} = require('node:util');
 const path = require('node:path');
 const {createRunner, matchExisting} = require('./runner');
 const {collectFiles, discoverFrontend} = require('./discovery');
@@ -10,6 +11,26 @@ const {discoverIdea} = require('./idea');
 const {createCompounds} = require('./compound');
 const {normalizeCompound} = require('./compound-config');
 const {redactLog} = require('./tools');
+const execFileAsync = promisify(execFile);
+
+async function listWorktrees(root) {
+  const real = await fs.realpath(root);
+  let paths = [real];
+  try {
+    const {stdout} = await execFileAsync('git', ['-C', real, 'worktree', 'list', '--porcelain'],
+      {timeout: 5000, windowsHide: true, maxBuffer: 1024 * 1024});
+    const parsed = stdout.split(/\r?\n/).filter(line => line.startsWith('worktree ')).map(line => line.slice(9));
+    if (parsed.length) paths = parsed;
+  } catch {}
+  const existing = [];
+  for (const item of paths) {
+    try {
+      const target = await fs.realpath(item);
+      if ((await fs.stat(target)).isDirectory() && !existing.includes(target)) existing.push(target);
+    } catch {}
+  }
+  return {worktrees: existing};
+}
 
 function defaultNames(rootReal, config, duplicateSpring) {
   const meta = config.metadata || {};
@@ -125,6 +146,7 @@ function createApplication(storageDir) {
     };
     switch (op) {
       case 'list': return list(root);
+      case 'worktrees': return listWorktrees(root);
       case 'saveCompound': return compoundOperation(root, op, request.compound?.id, request.compound);
       case 'removeCompound':
       case 'startCompound':

@@ -76,6 +76,17 @@ async function normalizeCwd(rootReal, value) {
   return (rel ? rel.split(path.sep).join('/') : '.');
 }
 
+async function normalizeLaunchRoot(rootReal, value) {
+  if (value === undefined || value === null || value === '') return rootReal;
+  if (typeof value !== 'string' || value.includes('\0')) throw new Error('启动根目录无效。');
+  let real;
+  try { real = await fs.realpath(path.resolve(rootReal, value)); }
+  catch (error) { throw new Error(`启动根目录不可用：${value}（${error.code || error.message}）`); }
+  const stat = await fs.stat(real);
+  if (!stat.isDirectory()) throw new Error(`启动根目录不是目录：${value}`);
+  return real;
+}
+
 function validateArgs(args = []) {
   if (!Array.isArray(args) || args.length > MAX_ARGS) throw new Error('启动参数无效或过多。');
   args.forEach((arg, index) => assertString(arg, `参数 ${index + 1}`, 8192, true));
@@ -297,18 +308,19 @@ function createRunner(storageDir, options = {}) {
     if (disposed) throw new Error('插件正在卸载，无法启动配置。');
     if (config.issues.length > 0) throw new Error('配置仍有未解决的识别问题，请先编辑确认。');
     if (!config.command.trim()) throw new Error('启动命令为空，请先补全配置。');
-    const cwd = await normalizeCwd(rootReal, config.cwd);
-    const cwdAbs = path.join(rootReal, cwd);
+    const launchRoot = await normalizeLaunchRoot(rootReal, config.root);
+    const cwd = await normalizeCwd(launchRoot, config.cwd);
+    const cwdAbs = path.join(launchRoot, cwd);
     function resolveCommand(command) {
       if (path.isAbsolute(command) || !(command.includes('/') || command.includes(path.sep))) return command;
       const resolved = path.resolve(cwdAbs, command);
-      if (!inside(rootReal, resolved)) throw new Error('启动命令不能指向项目外部。');
+      if (!inside(launchRoot, resolved)) throw new Error('启动命令不能指向项目外部。');
       return resolved;
     }
     const check = normalizeReadiness(config.readiness);
-    const fileEnv = await readEnvironment(rootReal, config.envFile);
+    const fileEnv = await readEnvironment(launchRoot, config.envFile);
     const launchEnv = {...fileEnv, ...config.env};
-    const env = process.platform === 'win32' ? windowsEnv(process.env, fileEnv, config.env || {}) : {...process.env, ...launchEnv};
+    const env = process.platform === 'win32' ? windowsEnv(process.env, fileEnv, config.env || {}) : {...process.env, PWD: cwdAbs, ...launchEnv};
     const stage = ({command, args = []}) => {
       const file = resolveCommand(command);
       return process.platform === 'win32' ? windowsLaunch(file, args, env, cwdAbs) : {command: file, file, args};
@@ -459,8 +471,10 @@ function createRunner(storageDir, options = {}) {
       if (!previous) throw new Error('找不到该启动配置。');
       input = {...previous, ...input};
     }
-    const cwd = await normalizeCwd(rootReal, input.cwd);
-    const config = normalizeConfig(rootReal, input, cwd);
+    const launchRoot = await normalizeLaunchRoot(rootReal, input.root);
+    const cwd = await normalizeCwd(launchRoot, input.cwd);
+    const config = normalizeConfig(launchRoot, input, cwd);
+    if (launchRoot === rootReal) delete config.root; else config.root = launchRoot;
     const index = data.configs.findIndex(existing => existing.id === config.id);
     if (index >= 0) {
       const previous = data.configs[index];
@@ -515,8 +529,10 @@ function createRunner(storageDir, options = {}) {
       for (const input of configs) {
         let config;
         try {
-          const cwd = await normalizeCwd(rootReal, input?.cwd);
-          config = normalizeConfig(rootReal, input, cwd);
+          const launchRoot = await normalizeLaunchRoot(rootReal, input?.root);
+          const cwd = await normalizeCwd(launchRoot, input?.cwd);
+          config = normalizeConfig(launchRoot, input, cwd);
+          if (launchRoot === rootReal) delete config.root; else config.root = launchRoot;
         } catch (error) {
           errors.push({id: input?.id, message: error.message});
           continue;

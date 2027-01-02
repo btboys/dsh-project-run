@@ -296,7 +296,7 @@ window.__ModuleLoader__.load({
     }
 
     function copyDraft(config) {
-      const {name, group, cwd, kind, command, args = []} = config;
+      const {name, group, root, cwd, kind, command, args = []} = config;
       const kept = args.filter((arg, i) => {
         const pathIndex = arg === '-f' || arg === '-p' ? i + 1 : i;
         if (['-f', '-p'].includes(args[pathIndex - 1])) {
@@ -309,7 +309,7 @@ window.__ModuleLoader__.load({
       const issues = !executable || config.issues?.length || kept.length !== args.length || Object.keys(config.env || {}).length || config.readiness
         || config.envFile || config.beforeRun
         ? [(executable ? '' : '启动命令未复制。') + '副本未复制环境变量、环境文件、启动前任务、自定义参数、就绪检测和原识别信息。请补全并核对启动配置。'] : [];
-      return {id: newConfigId(), name: `${name}（副本）`, group, cwd, kind, command: executable, args: kept, env: {}, issues};
+      return {id: newConfigId(), name: `${name}（副本）`, group, root, cwd, kind, command: executable, args: kept, env: {}, issues};
     }
 
     const SECRET_SEGMENTS = new Set(['password', 'passwd', 'pwd', 'pass', 'secret', 'token', 'apikey', 'accesskey',
@@ -1356,14 +1356,24 @@ window.__ModuleLoader__.load({
         finally { setBusy(''); }
       };
 
+      const loadWorktrees = async () => {
+        if (!sessionId) return;
+        try {
+          const data = await rpc(sessionId, 'worktrees');
+          const options = data && Array.isArray(data.worktrees) ? data.worktrees : [];
+          setEditing(previous => previous ? {...previous, worktreeOptions: options} : previous);
+        } catch {}
+      };
+
       const openNew = () => {
         setError('');
         setNotice('');
         setConfirmDelete(null);
         setEditing({
-          id: newConfigId(), name: '', cwd: '.', command: '',
+          id: newConfigId(), name: '', root: '', cwd: '.', command: '',
           argsText: '', envText: '', kind: 'command', issues: [], isNew: true, original: null, clearIssues: false,
         });
+        loadWorktrees();
         setTab('configs');
       };
 
@@ -1382,6 +1392,7 @@ window.__ModuleLoader__.load({
           envText: envToText(env),
           isNew: copy, original: config, clearIssues: false,
         });
+        loadWorktrees();
         setTab('configs');
       };
 
@@ -1399,6 +1410,7 @@ window.__ModuleLoader__.load({
           const env = parseEnvText(editing.envText);
           const config = {...(editing.original || {}),
             group: editing.group || '',
+            root: String(editing.root || '').trim() || null,
             readiness: editing.readiness || null,
             envFile: editing.envFile?.trim() || null,
             beforeRun: before ? {command: before, args: lines(editing.beforeArgs || '', editing.original?.beforeRun?.args)} : null,
@@ -1461,11 +1473,16 @@ window.__ModuleLoader__.load({
           h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '分组'),
             h('input', {className: 'dpr-input', value: e.group || '', maxLength: 80, onChange: update('group'), placeholder: '未分组'})),
           h('div', {className: 'dpr-form-grid'},
-            h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '配置名称'),
-              h('input', {className: 'dpr-input', value: e.name, onChange: update('name'), placeholder: '例如：订单服务', autoFocus: e.isNew})),
+          h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '配置名称'),
+            h('input', {className: 'dpr-input', value: e.name, onChange: update('name'), placeholder: '例如：订单服务', autoFocus: e.isNew})),
             h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '工作目录'),
               h('input', {className: 'dpr-input', value: e.cwd, onChange: update('cwd'), placeholder: '.'}),
-              h('span', {className: 'dpr-hint'}, '相对于当前项目的路径，例如 . 或 apps/web。'))),
+              h('span', {className: 'dpr-hint'}, '相对于启动根目录的路径，例如 . 或 apps/web。'))),
+          h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动根目录（可选）'),
+            h('input', {className: 'dpr-input', value: e.root || '', onChange: update('root'), list: 'dpr-worktree-options',
+              placeholder: '留空使用当前会话项目；可输入或选择工作树根目录'}),
+            h('datalist', {id: 'dpr-worktree-options'}, (e.worktreeOptions || []).map(item => h('option', {key: item, value: item}))),
+            h('span', {className: 'dpr-hint'}, '可输入相对或绝对路径，或从已有工作树中选择；工作目录、环境文件、启动前命令和相对路径命令都相对于它解析。')),
           h('label', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动命令'),
             h('input', {className: 'dpr-input', value: e.command, onChange: update('command'), placeholder: '例如：pnpm dev 或 ./mvnw spring-boot:run'}),
              h('span', {className: 'dpr-hint'}, '直接执行程序，不经过 shell。相对路径命令按工作目录解析。')),
@@ -1558,6 +1575,8 @@ window.__ModuleLoader__.load({
             h('code', {className: 'dpr-code'}, commandLine(config))),
           config.beforeRun && h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动前命令'),
             h('code', {className: 'dpr-code'}, commandLine(config.beforeRun))),
+          config.root && h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '启动根目录'),
+            h('code', {className: 'dpr-code'}, config.root)),
           config.envFile && h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '环境文件'),
             h('code', {className: 'dpr-code'}, config.envFile)),
           h('div', {className: 'dpr-field'}, h('span', {className: 'dpr-label'}, '工作目录'),

@@ -19,8 +19,8 @@ const PUBLIC_ERRORS = [
 ];
 
 // Arguments and arbitrary import metadata may contain credentials, even without a recognizable key.
-function summary({id, name, kind, cwd, env, args, issues, saved, requiresSelection, readiness}) {
-  return {id, name, ...(kind && {kind}), cwd, envKeys: Object.keys(env || {}),
+function summary({id, name, kind, root, cwd, env, args, issues, saved, requiresSelection, readiness}) {
+  return {id, name, ...(kind && {kind}), ...(root && {root}), cwd, envKeys: Object.keys(env || {}),
     ...(readiness && {readinessType: readiness.type}),
     argCount: args?.length || 0, issueCount: issues?.length || 0,
     ...(saved !== undefined && {saved}), ...(requiresSelection && {requiresSelection})};
@@ -99,6 +99,7 @@ function createProjectRunTool(ctx, app) {
             name: { type: 'string' },
             command: { type: 'string' },
             args: { type: 'array', items: { type: 'string' } },
+            root: {type: ['string', 'null'], description: '启动根目录（可选），可填工作树目录的相对或绝对路径；留空使用当前会话项目。工作目录、环境文件和相对命令都相对于它解析。'},
             cwd: { type: 'string' },
             env: { type: 'object', additionalProperties: true },
             envFile: {type: ['string', 'null'], description: '项目根目录下的相对路径，启动时读取 KEY=VALUE；显式 env 优先，null 关闭。'},
