@@ -46,7 +46,8 @@ test('a config can run from a manually specified worktree root', {skip: process.
   const saved = await call('save', {config: {...config, ...probe, root: tree, cwd: 'module', envFile: '.env', beforeRun: probe}});
   assert.equal(saved.config.root, realTree);
   await call('start');
-  assert.match((await wait('exited')).text, /true worktree from-tree[\s\S]*true worktree from-tree/);
+  const text = (await wait('exited')).text.replace(/\x1b\[[0-9;]*m/g, '');
+  assert.match(text, /true worktree from-tree[\s\S]*true worktree from-tree/);
   const partial = {...config, ...probe};
   const relative = await call('save', {config: {...partial, root: path.relative(await fs.realpath(root), realTree)}});
   assert.equal(relative.config.root, realTree);
